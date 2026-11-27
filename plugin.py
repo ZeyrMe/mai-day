@@ -97,6 +97,8 @@ class Plugin(EcosystemMixin, MaiBotPlugin):
             self.engine.config = self.config
             self.engine.zone = __import__("zoneinfo").ZoneInfo(self.config.timezone)
             self.calendar_checked = ""
+            if not self.config.enabled:
+                await self.sync_frequency()
 
     async def prepare_day(self):
         if self.prepare_lock.locked():
@@ -592,15 +594,20 @@ class Plugin(EcosystemMixin, MaiBotPlugin):
         if str((state.get("current_block") or {}).get("id", "")).startswith("todo:"):
             state["current_block"] = self.sanitize_projection(state["current_block"])
             state["anchor"] = render(self.config.anchor_template, title="有安排", status="")
-        owned_scope = not stream_id or await self.in_scope(stream_id=stream_id)
-        is_obs = bool(stream_id and self.stream_observation(stream_id))
+        route = self.store.data["routes"].get(stream_id, {})
+        group = route.get("group_id")
+        owned_scope = not stream_id or (group and await self.in_scope(stream_id=stream_id))
+        is_obs = bool(group and self.stream_observation(stream_id))
         sleeping_silent = bool(state["sleeping"] and self.config.sleep_silence)
         return result(
             {
                 **state,
                 "frequency_owner": bool(
-                    self.config.enabled
-                    and (is_obs or (owned_scope and (self.config.weights.enabled or sleeping_silent)))
+                    stream_id in self.coordination.owned
+                    or (
+                        self.config.enabled
+                        and (is_obs or (owned_scope and (self.config.weights.enabled or sleeping_silent)))
+                    )
                 ),
             }
         )

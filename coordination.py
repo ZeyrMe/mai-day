@@ -3,17 +3,17 @@
 import asyncio
 import contextlib
 import json
-import math
 from datetime import timedelta
 
 from .engine import parse
+from .frequency_lease import FrequencyLease, yield_peer
 from .runtime import identity, optional_api, render
 
 
 class Coordination:
     def __init__(self, plugin):
         self.plugin = plugin
-        self.owned = {}
+        self.lease = FrequencyLease()
         self.users = {}
         self.status = {}
         self.means = {}
@@ -28,16 +28,17 @@ class Coordination:
         while len(self.users) > limit:
             del self.users[next(iter(self.users))]
 
+    @property
+    def owned(self):
+        return self.lease.owned
+
+    async def take_frequency(self, stream):
+        ctx = self.plugin.ctx
+        return await yield_peer(ctx, "mai-insights", stream) and await yield_peer(ctx, "mai-circle", stream)
+
     async def _apply_adjust(self, stream, desired):
         p = self.plugin
-        current = await p.ctx.frequency.get_adjust(stream)
-        if not isinstance(current, dict) or not current.get("success"):
-            return False
-        prior = self.owned.get(stream)
-        original = prior[0] if prior else float(current["value"])
-        sent = await p.ctx.frequency.set_adjust(stream, desired)
-        if isinstance(sent, dict) and sent.get("success"):
-            self.owned[stream] = (original, desired)
+        if await self.lease.apply(p.ctx, stream, desired, handoff=self.take_frequency):
             p.store.data.setdefault("frequency_adjust", {})[stream] = desired
             return True
         return False
@@ -126,15 +127,11 @@ class Coordination:
             await self._apply_adjust(stream, desired)
 
     async def restore(self, only=None):
-        for stream, (original, written) in list(self.owned.items()):
-            if only and stream != only:
-                continue
-            with contextlib.suppress(Exception):
-                current = await self.plugin.ctx.frequency.get_adjust(stream)
-                if current.get("success") and math.isclose(float(current["value"]), written):
-                    await self.plugin.ctx.frequency.set_adjust(stream, original)
-            self.owned.pop(stream, None)
-            self.plugin.store.data.setdefault("frequency_adjust", {}).pop(stream, None)
+        await self.lease.release(self.plugin.ctx, only)
+        recorded = self.plugin.store.data.setdefault("frequency_adjust", {})
+        for stream in list(recorded):
+            if (not only or only == stream) and stream not in self.owned:
+                del recorded[stream]
 
     async def catchup(self, sleeping, previous):
         p = self.plugin
