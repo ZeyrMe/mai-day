@@ -2,7 +2,7 @@
 
 让麦麦拥有真实的日常生活作息与时间安排：内置学生、上班族、夜猫子等周模板，支持时间波动、午睡、热聊延睡、主动早晚安与日程冲突查询；夜间睡眠自动将 QQ 群聊回复频率归零（保留消息与记忆学习、不消耗思考），醒来自动回顾错过聊天，支持白名单与 WebUI 时间线预览。
 
-![Version](https://img.shields.io/badge/version-0.2.0-brightgreen)
+![Version](https://img.shields.io/badge/version-0.3.0-brightgreen)
 ![MaiBot](https://img.shields.io/badge/MaiBot-1.4.8%2B-2f81f7)
 ![SDK](https://img.shields.io/badge/SDK-2.23.0-0e8a16)
 ![Python](https://img.shields.io/badge/Python-3.12%2B-3776ab)
@@ -11,7 +11,7 @@
 
 | 项目 | 说明 |
 |---|---|
-| 当前版本 | `0.2.0` |
+| 当前版本 | `0.3.0` |
 | 兼容范围 | MaiBot `1.4.8+` / SDK `2.23.0` |
 | 额外依赖 | 无额外第三方依赖 |
 | 问题反馈 | [GitHub Issues](https://github.com/ZeyrMe/mai-day/issues) |

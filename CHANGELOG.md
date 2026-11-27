@@ -2,7 +2,7 @@
 
 本日志遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/) 规范。
 
-## [Unreleased]
+## [0.3.0] - 2026-11-27
 
 ### 新增
 - **连续时间轴与七天档期**：统一按本地自然日与连续时间段计算作息（支持跨午夜时段）；`availability` 与 `query_today_schedule` 支持查询未来七天内的日程冲突；自动把 `mai-insights` 观察群列表纳入静音范围。
