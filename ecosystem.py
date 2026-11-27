@@ -173,7 +173,8 @@ class ScopeGate:
 
     async def resolve(self, ref, ctx, config, local=None):
         if local is not None:
-            return local(ref)
+            data = local(ref)
+            return {"resolved": True, **data}
         cached = self.cache.get(ref)
         if cached and time.monotonic() < cached[0]:
             return cached[1]
@@ -196,11 +197,11 @@ class ScopeGate:
         except Exception:
             pass
         if not isinstance(data, dict):
-            data = {"groups": [], "privates": [], "users": []}
+            data = None
             if ref not in self.warned:
                 logger = getattr(ctx, "logger", None)
                 if logger:
-                    logger.warning("公共范围引用 %s 暂不可用，按空集合处理", ref)
+                    logger.warning("公共范围引用 %s 暂不可用，排除规则将拒绝当前请求", ref)
                 self.warned.add(ref)
         self.cache[ref] = (time.monotonic() + config.reference_cache_seconds, data)
         return data
@@ -221,10 +222,21 @@ class ScopeGate:
                 else:
                     destination.add(anchor(value, default))
         # All references share one deadline; a long list cannot multiply ingress latency.
+        pending = set(refs)
         try:
             async with asyncio.timeout(config.api_timeout_seconds):
                 for ref, destinations in refs.items():
                     data = await self.resolve(ref, ctx, config, local)
+                    denying = config.mode == "blacklist" or any(dest is excluded for dest in destinations)
+                    if (
+                        not isinstance(data, dict)
+                        or data.get("resolved") is False
+                        or (denying and data.get("resolved") is not True)
+                    ):
+                        if denying:
+                            return False
+                        pending.discard(ref)
+                        continue
                     values = set()
                     for name, kind in (("groups", "group"), ("privates", "private"), ("users", "user")):
                         for value in data.get(name, []):
@@ -234,21 +246,23 @@ class ScopeGate:
                                 continue
                     for destination in destinations:
                         destination.update(values)
+                    pending.discard(ref)
         except TimeoutError:
-            for ref in refs:
-                if ref not in self.cache:
-                    self.cache[ref] = (
-                        time.monotonic() + config.reference_cache_seconds,
-                        {"groups": [], "privates": [], "users": []},
-                    )
+            for ref in pending:
+                self.cache[ref] = (time.monotonic() + config.reference_cache_seconds, None)
             logger = getattr(ctx, "logger", None)
             if logger and "timeout" not in self.warned:
-                logger.warning("公共范围引用查询超时，未解析引用按空集合处理")
+                logger.warning("公共范围引用查询超时，排除规则将拒绝当前请求")
                 self.warned.add("timeout")
+            if any(
+                config.mode == "blacklist" or any(dest is excluded for dest in refs[ref]) for ref in pending
+            ):
+                return False
         if chat.kind == "unknown" and (
             config.mode == "whitelist"
             or not config.allow_private
             or excluded
+            or config.exclude
             or (config.mode == "blacklist" and (targets or refs))
         ):
             return False

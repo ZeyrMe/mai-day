@@ -38,6 +38,8 @@ sleepy_hint = "，有点困准备睡了"
 waking_hint = "，刚醒还有点懵"
 sleep_hint = "，已经睡了"
 low_energy_hint = "，有点犯困"
+low_energy_start = "13:00"
+low_energy_end = "15:00"
 greeting_instruction = "顺着当下状态和当前会话平时的说话风格，随口说一句自然的{kind}，别像播报也不列条目。"
 event_template = "{kind}：{detail}"
 

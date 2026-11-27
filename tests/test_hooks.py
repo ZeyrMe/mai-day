@@ -166,16 +166,16 @@ async def test_service_authorization_expires_and_can_be_revoked(plugin):
 async def test_receiving_messages_batches_route_persistence(plugin, monkeypatch):
     from unittest.mock import Mock
 
-    save = Mock(wraps=plugin.store.save)
-    monkeypatch.setattr(plugin.store, "save", save)
+    save = Mock(wraps=plugin.store._write)
+    monkeypatch.setattr(plugin.store, "_write", save)
     message = {"platform": "qq", "session_id": "s", "message_info": {"user_info": {"user_id": "u"}}}
     for _ in range(10):
         await plugin.observe_message(message=message)
     save.assert_not_called()
     assert plugin.store.data["routes"]["s"]["human_at"]
-    plugin.flush_state()
+    await plugin.flush_state()
     save.assert_called_once()
-    plugin.flush_state()
+    await plugin.flush_state()
     save.assert_called_once()
     await plugin.observe_message(message=message)
     await plugin.on_unload()

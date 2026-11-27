@@ -8,9 +8,10 @@ import os
 import re
 import tempfile
 from collections import OrderedDict
-from datetime import datetime, timezone
+from copy import deepcopy
 from pathlib import Path
 from string import Formatter
+from threading import Lock
 from typing import Any
 
 
@@ -52,32 +53,59 @@ def inject(kwargs: dict, plugin_id: str, text: str, limit: int) -> dict:
             return {"action": "continue", "modified_kwargs": kwargs}
         identity = f"zeyr:{plugin_id}:context"
         items = [item for item in kwargs["items"] if item.get("meta", {}).get("item_id") != identity]
-        used = sum(
-            len(str(part.get("text", "")))
+        peer_texts = {
+            item.get("meta", {}).get("item_id"): "".join(
+                str(part.get("text", "")) for part in item.get("parts", []) if part.get("type") == "text"
+            )
             for item in items
             if str(item.get("meta", {}).get("item_id", "")).startswith("zeyr:")
-            for part in item.get("parts", [])
-            if part.get("type") == "text"
+        }
+        text = budget_hint(plugin_id, text, limit, peer_texts)
+        index = next(
+            (pos for pos, item in enumerate(items) if item.get("item_type") != "SystemMessageItem"),
+            len(items),
         )
-        limit = min(limit, max(0, 280 - used))
-        items.append(
-            {
-                "item_type": "UserMessageItem",
-                "meta": {
-                    "item_id": identity,
-                    "logical_turn_id": None,
-                    "timestamp": datetime.now(timezone.utc).isoformat(),
+        if text:
+            items.insert(
+                index,
+                {
+                    "item_type": "SystemMessageItem",
+                    "meta": {
+                        "item_id": identity,
+                        "logical_turn_id": None,
+                        "timestamp": "1970-01-01T00:00:00+00:00",
+                    },
+                    "parts": [{"type": "text", "text": text}],
                 },
-                "parts": [{"type": "text", "text": text[:limit]}],
-            }
-        )
+            )
         kwargs = {**kwargs, "items": items}
     else:
-        kwargs = {
-            **kwargs,
-            "extra_prompt": "\n".join(filter(None, [kwargs.get("extra_prompt", ""), text[:limit]])),
+        headings = {
+            "mai-day": "作息参考：",
+            "mai-profile": "档案参考：",
+            "mai-circle": "关系参考：",
+            "mai-calendar": "日历参考：",
         }
+        heading = headings.get(plugin_id, "背景参考：")
+        lines = [line for line in kwargs.get("extra_prompt", "").split("\n") if not line.startswith(heading)]
+        peers = {
+            f"zeyr:{name}:context": line
+            for name, prefix in headings.items()
+            for line in lines
+            if line.startswith(prefix)
+        }
+        hint = budget_hint(plugin_id, heading + " ".join(text.split()), limit + len(heading), peers)
+        if len(hint) > len(heading):
+            lines.append(hint)
+        kwargs = {**kwargs, "extra_prompt": "\n".join(filter(None, lines))}
     return {"action": "continue", "modified_kwargs": kwargs}
+
+
+def budget_hint(plugin_id: str, text: str, limit: int, peers: dict) -> str:
+    day_size = len(peers.get("zeyr:mai-day:context", ""))
+    reserve = max(0, 25 - day_size) if plugin_id != "mai-day" else 0
+    remaining = max(0, 280 - sum(map(len, peers.values())) - reserve)
+    return text[: min(limit, remaining)]
 
 
 def identity(message: dict) -> tuple[str, str, str, str]:
@@ -126,18 +154,57 @@ class StateFile:
     def __init__(self, path: Path, initial: dict):
         self.path = path
         self.data = json.loads(json.dumps(initial))
+        self.dirty = False
+        self._write_lock = asyncio.Lock()
+        self._disk_lock = Lock()
+        self._revision = 0
+        self._written = 0
         if path.exists():
             loaded = json.loads(path.read_text())
             if loaded.get("schema_version") != initial["schema_version"]:
                 raise ValueError("不支持的状态文件版本")
-            self.data = loaded
+            self.data.update(loaded)
 
     def save(self) -> None:
+        self._revision += 1
+        self._write_revision(self._revision, self.data)
+        self.dirty = False
+
+    def mark_dirty(self) -> None:
+        self.dirty = True
+
+    async def flush(self) -> None:
+        async with self._write_lock:
+            if not self.dirty:
+                return
+            snapshot = deepcopy(self.data)
+            self.dirty = False
+            self._revision += 1
+            write = asyncio.create_task(asyncio.to_thread(self._write_revision, self._revision, snapshot))
+            try:
+                await asyncio.shield(write)
+            except BaseException:
+                self.dirty = True
+                if not write.done():
+                    await write
+                raise
+
+    async def commit(self) -> None:
+        self.mark_dirty()
+        await self.flush()
+
+    def _write_revision(self, revision, data):
+        with self._disk_lock:
+            if revision > self._written:
+                self._write(data)
+                self._written = revision
+
+    def _write(self, data: dict) -> None:
         self.path.parent.mkdir(parents=True, exist_ok=True)
         fd, name = tempfile.mkstemp(prefix=".state-", dir=self.path.parent)
         try:
             with os.fdopen(fd, "w") as handle:
-                json.dump(self.data, handle, ensure_ascii=False)
+                json.dump(data, handle, ensure_ascii=False)
                 handle.flush()
                 os.fsync(handle.fileno())
             os.replace(name, self.path)
@@ -171,3 +238,12 @@ def send_succeeded(response: Any) -> bool:
 
 def send_receipt(response: Any, fallback: str) -> str:
     return str(response.get("message_id") or fallback) if isinstance(response, dict) else fallback
+
+
+async def service_send(ctx: Any, text: str, stream_id: str, **kwargs: Any) -> Any:
+    """Authorize only this exact service output; day remains an optional dependency."""
+    await optional_api(ctx, "zeyr.mai-day.authorize_service_send", stream_id=stream_id, text=text)
+    try:
+        return await ctx.send.text(text, stream_id, **kwargs)
+    finally:
+        await optional_api(ctx, "zeyr.mai-day.revoke_service_send", stream_id=stream_id, text=text)

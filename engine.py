@@ -40,13 +40,16 @@ class Engine:
     def now(self):
         return datetime.now(self.zone)
 
-    def logical_date(self, now):
-        local = now.astimezone(self.zone)
-        return (local - timedelta(hours=self.config.day_rollover_hour)).date()
+    def calendar_date(self, now):
+        return now.astimezone(self.zone).date()
 
     def wall(self, day: date, hhmm: str):
-        value = datetime.combine(day, time.fromisoformat(hhmm), self.zone)
-        if value.hour < self.config.day_rollover_hour:
+        return datetime.combine(day, time.fromisoformat(hhmm), self.zone)
+
+    def hard_bedtime(self, start):
+        start = start.astimezone(self.zone)
+        value = self.wall(start.date(), self.config.hard_bedtime)
+        if value < start and start.hour >= 12 and value.hour < 12:
             value += timedelta(days=1)
         return value
 
@@ -58,15 +61,51 @@ class Engine:
         row = {
             "id": key,
             "at": now.isoformat(),
-            "logical_date": self.logical_date(now).isoformat(),
+            "calendar_date": self.calendar_date(now).isoformat(),
             "kind": kind,
             "text": render(self.config.event_template, kind=_EVENT_LABELS.get(kind, kind), detail=detail),
             "source": source,
             **fields,
         }
+        self.store.data["event_revision"] = self.event_revision + 1
         self.store.data["events"].append(row)
-        self.store.save()
+        self.store.mark_dirty()
         return row
+
+    @property
+    def event_revision(self):
+        return self.store.data.get("event_revision", len(self.store.data["events"]))
+
+    def prune_history(self, now):
+        data = self.store.data
+        day = self.calendar_date(now)
+        if data.get("history_pruned_on") == day.isoformat():
+            return
+        cutoff = now - timedelta(days=max(3, self.config.window_days))
+        data["event_revision"] = self.event_revision
+        data["events"] = [row for row in data["events"] if parse(row["at"]) >= cutoff]
+        data["manual"] = [row for row in data["manual"] if parse(row["end"]) >= cutoff]
+        day_cutoff = self.calendar_date(cutoff).isoformat()
+        for key in ("plans", "future_revisions", "greetings"):
+            if key in data:
+                data[key] = {stamp: row for stamp, row in data[key].items() if stamp[:10] >= day_cutoff}
+        live_blocks = {row["id"] for row in data["manual"]}
+        for key in ("plans", "future_revisions"):
+            live_blocks.update(row["id"] for plan in data.get(key, {}).values() for row in plan["blocks"])
+        data["overlays"] = {
+            key: row
+            for key, row in data["overlays"].items()
+            if key in live_blocks or (row.get("start") and parse(row["start"]) >= cutoff)
+        }
+        data["leases"] = {
+            key: row for key, row in data["leases"].items() if parse(row["expires_at"]) >= cutoff
+        }
+        for key, row in list(data["settlements"].items()):
+            # Legacy receipts get one full retention window after upgrading.
+            if parse(row.setdefault("at", now.isoformat())) < cutoff:
+                del data["settlements"][key]
+        data["history_pruned_on"] = day.isoformat()
+        self.store.mark_dirty()
 
     def block_row(self, day, block, key):
         start, end = self.wall(day, block.start), self.wall(day, block.end)
@@ -74,6 +113,7 @@ class Engine:
             end += timedelta(days=1)
         return {
             "id": key,
+            "source_id": key,
             "start": start.isoformat(),
             "end": end.isoformat(),
             "title": block.title,
@@ -89,6 +129,14 @@ class Engine:
         data = self.store.data
         if key in data["plans"]:
             return data["plans"][key]
+        plan = self.draft(day, context, todos)
+        data["plans"][key] = plan
+        self.store.save()
+        return plan
+
+    def draft(self, day, context=None, todos=None, *, salt=""):
+        key = day.isoformat()
+        data = self.store.data
         week = self.config.preset_map[self.config.preset]
         weekend = (context or {}).get("is_workday") is False
         if (context or {}).get("is_workday") is None:
@@ -112,7 +160,8 @@ class Engine:
                         "id": f"todo:{todo['id']}",
                         "start": start.isoformat(),
                         "end": end.isoformat(),
-                        "title": str(todo["text"]),
+                        "title": str(todo.get("text", "有安排")),
+                        "stream_id": str(todo.get("stream_id", "")),
                         "flexibility": "locked"
                         if todo.get("ownership") == "mutual"
                         else todo.get("flexibility", "soft"),
@@ -122,7 +171,7 @@ class Engine:
             except (KeyError, ValueError, TypeError):
                 continue
         settings = self.config.volatility[self.config.volatility_level]
-        seed = int.from_bytes(hashlib.sha256(key.encode()).digest()[:8], "big")
+        seed = int.from_bytes(hashlib.sha256((key + salt).encode()).digest()[:8], "big")
         rng = random.Random(seed)
         locked = [row for row in rows if row["flexibility"] == "locked"]
         conflicts = []
@@ -142,7 +191,8 @@ class Engine:
                 parse(row["end"]) + timedelta(minutes=delta),
             )
             if row["sleeping"]:
-                start = min(start, self.wall(day, self.config.hard_bedtime))
+                hard = self.hard_bedtime(parse(row["start"]))
+                start = min(start, hard)
             for anchor in locked:
                 a, b = parse(anchor["start"]), parse(anchor["end"])
                 if parse(row["start"]) >= b:
@@ -187,8 +237,8 @@ class Engine:
                         "negotiable": True,
                     }
                 )
-        plan = {
-            "logical_date": key,
+        return {
+            "calendar_date": key,
             "generated_at": self.now().isoformat(),
             "preset": self.config.preset,
             "volatility_level": self.config.volatility_level,
@@ -197,24 +247,34 @@ class Engine:
             "conflicts": conflicts,
             "calendar": context or {},
         }
-        data["plans"][key] = plan
-        self.store.save()
-        return plan
 
-    def effective_blocks(self, now):
-        day = self.logical_date(now)
+    def effective_blocks(self, now, until=None):
+        day = self.calendar_date(now)
         rows = []
-        for offset in range(-(self.config.window_days - 1), 1):
-            plan = self.plan(day + timedelta(days=offset))
+        max_offset = max(1, (self.calendar_date(until) - day).days) if until else 1
+        plans = []
+        for offset in range(-1, max_offset + 1):
+            target = day + timedelta(days=offset)
+            plan = self.store.data["plans"].get(target.isoformat()) or self.draft(target)
+            plans.append(plan)
             rows.extend({**row} for row in plan["blocks"])
         rows.extend(
             dict(row) for row in self.store.data["manual"] if parse(row["end"]) > now - timedelta(days=3)
         )
-        for plan in self.store.data["plans"].values():
+        revisions = self.store.data.get("future_revisions", {})
+        for offset in range(-1, max_offset + 1):
+            revision = revisions.get((day + timedelta(days=offset)).isoformat())
+            if revision:
+                suppressed = set(revision["suppressed"])
+                rows = [row for row in rows if row["id"] not in suppressed]
+                rows.extend(dict(row) for row in revision["blocks"])
+                plans.append(revision)
+        indexed = {row["id"]: row for row in rows}
+        for plan in plans:
             for change in plan.get("sampled_changes", []):
                 if "duration_minutes" not in change:
                     continue
-                original = next((row for row in rows if row["id"] == change["block_id"]), None)
+                original = indexed.get(change["block_id"])
                 if original:
                     deviation = dict(original)
                     deviation["id"] += ":micro"
@@ -231,9 +291,6 @@ class Engine:
         if calendar is not None:
             rows = [row for row in rows if not row["id"].startswith("todo:")]
             rows.extend(dict(row) for row in calendar.values() if parse(row["end"]) > now - timedelta(days=3))
-        for revision in self.store.data.get("future_revisions", {}).values():
-            rows = [row for row in rows if row["id"] not in revision["suppressed"]]
-            rows.extend(dict(row) for row in revision["blocks"])
         # Delays and compensation are overlays, never mutations of the original plan.
         for row in rows:
             overlay = self.store.data["overlays"].get(row["id"], {})
@@ -276,12 +333,11 @@ class Engine:
             return {
                 "now": now.isoformat(),
                 "calendar_date": now.date().isoformat(),
-                "logical_date": self.logical_date(now).isoformat(),
                 "sleeping": False,
                 "phase": "disabled",
                 "current_block": None,
                 "anchor": "",
-                "revision": len(self.store.data["events"]),
+                "revision": self.event_revision,
             }
         rows = self.effective_blocks(now)
         active = [row for row in rows if parse(row["start"]) <= now < parse(row["end"])]
@@ -311,6 +367,7 @@ class Engine:
             bool(current["sleeping"]) or (forced_sleep and current["flexibility"] != "locked")
         ) and not wake_until > now
         status = ""
+        low_energy = False
         if sleeping:
             status = self.config.sleep_hint
         elif self.config.good_morning_mode == "passive_hint" and now - awake_since <= timedelta(
@@ -326,26 +383,26 @@ class Engine:
             ]
             if impending and self.config.good_night_mode == "passive_hint":
                 status = self.config.sleepy_hint
-            elif (
-                self.config.volatility[self.config.volatility_level].energy
-                and self.config.nap.enabled
-                and self.config.nap.start <= now.strftime("%H:%M") < self.config.nap.end
-            ):
-                status = self.config.low_energy_hint
+            else:
+                clock = now.strftime("%H:%M")
+                start, end = self.config.low_energy_start, self.config.low_energy_end
+                in_window = start <= clock < end if start <= end else clock >= start or clock < end
+                low_energy = self.config.volatility[self.config.volatility_level].energy and in_window
+                if low_energy:
+                    status = self.config.low_energy_hint
         return {
             "now": now.isoformat(),
             "calendar_date": now.date().isoformat(),
-            "logical_date": self.logical_date(now).isoformat(),
             "sleeping": sleeping,
+            "low_energy": low_energy,
             "phase": "sleep" if sleeping else "awake",
             "current_block": current,
             "anchor": render(self.config.anchor_template, title=current["title"], status=status)[
                 : self.config.hint_chars
             ],
-            "revision": len(self.store.data["events"]),
+            "revision": self.event_revision,
             "sleep_debt_minutes": self.store.data["sleep_debt_minutes"],
             "negotiable": current.get("negotiable", current["flexibility"] != "locked"),
-            "frequency_adjust": self.store.data.get("frequency_adjust", {}),
         }
 
     def transition(self, now=None):
@@ -354,10 +411,16 @@ class Engine:
         previous = self.store.data.get("last_state")
         if not self.config.enabled:
             return state, previous
-        if not self.store.data.get("awake_since"):
+        awake_since = parse(self.store.data.get("awake_since") or now.isoformat())
+        if not self.store.data.get("awake_since") or (
+            not state["sleeping"]
+            and now - awake_since
+            >= timedelta(hours=self.config.max_awake_hours + self.config.forced_rest_hours)
+        ):
             self.store.data["awake_since"] = now.isoformat()
         if previous and previous["sleeping"] and not state["sleeping"]:
             self.store.data["awake_since"] = now.isoformat()
+            state = self.state(now)
             if str(previous.get("block_id", "")).endswith(":nap"):
                 self.store.data["sleep_debt_minutes"] = max(
                     0, self.store.data["sleep_debt_minutes"] - self.config.nap.duration_minutes
@@ -370,9 +433,9 @@ class Engine:
                 )
                 overlay["compensated"] = True
                 self.event("sleep_compensated", f"多睡了 {int(round(compensation))} 分钟补觉", now)
-            self.event("wake", state["anchor"], now, event_id=f"wake:{now.isoformat()}")
+            self.event("wake", "醒了", now, event_id=f"wake:{now.isoformat()}")
         elif previous and not previous["sleeping"] and state["sleeping"]:
-            self.event("sleep", state["anchor"], now, event_id=f"sleep:{now.isoformat()}")
+            self.event("sleep", "休息了", now, event_id=f"sleep:{now.isoformat()}")
         if previous and previous.get("block_id") != state["current_block"]["id"]:
             self.event(
                 "block_end",
@@ -386,7 +449,7 @@ class Engine:
             "title": state["current_block"]["title"],
             "start": state["current_block"].get("start", ""),
         }
-        self.store.save()
+        self.store.mark_dirty()
         return state, previous
 
     def defer_sleep(self, now, multiplier=1):
@@ -406,13 +469,8 @@ class Engine:
         if not candidates:
             return False
         row = min(candidates, key=lambda row: row["start"])
-        original = next(
-            item
-            for plan in self.store.data["plans"].values()
-            for item in plan["blocks"]
-            if item["id"] == row["id"]
-        )
-        hard = self.wall(date.fromisoformat(row["id"][:10]), self.config.hard_bedtime)
+        original = row
+        hard = self.hard_bedtime(parse(row["start"]))
         until = min(now + timedelta(minutes=self.config.delay_minutes * multiplier), hard, parse(row["end"]))
         # A locked upcoming appointment always limits the deferral.
         for anchor in rows:
@@ -461,7 +519,8 @@ class Engine:
                     "id": key,
                     "start": start.isoformat(),
                     "end": end.isoformat(),
-                    "title": str(todo["text"]),
+                    "title": str(todo.get("text", "有安排")),
+                    "stream_id": str(todo.get("stream_id", "")),
                     "sleeping": False,
                     "flexibility": "locked"
                     if todo["ownership"] == "mutual"
@@ -475,7 +534,7 @@ class Engine:
             self.event("calendar_updated", f"更新了 {len(projected)} 条今日约定安排", now)
 
     def add_manual(self, block: Block, now, day=None):
-        row = self.block_row(day or self.logical_date(now), block, f"manual:{uuid.uuid4().hex}")
+        row = self.block_row(day or self.calendar_date(now), block, f"manual:{uuid.uuid4().hex}")
         if parse(row["end"]) <= now:
             raise ValueError("日程结束时间已经过去")
         for other in self.effective_blocks(now):
@@ -492,32 +551,49 @@ class Engine:
 
     def replan_future(self, day, now):
         original = self.plan(day)
-
-        class DraftStore:
-            def __init__(self):
-                self.data = initial_state()
-
-            def save(self):
-                pass
-
-        draft = Engine(self.config, DraftStore())
-        revised = draft.plan(day, original.get("calendar"), [])
+        revisions = self.store.data.setdefault("future_revisions", {})
+        previous = revisions.get(day.isoformat(), {})
+        started = [row for row in previous.get("blocks", []) if parse(row["start"]) <= now]
+        started_ids = {row["id"] for row in started}
+        started_sources = {row.get("source_id", row["id"]) for row in started}
+        already_suppressed = set(previous.get("suppressed", []))
+        started_sources.update(
+            row.get("source_id", row["id"])
+            for row in original["blocks"]
+            if row["id"] not in already_suppressed and parse(row["start"]) <= now
+        )
         revision_id = uuid.uuid4().hex
+        revised = self.draft(day, original.get("calendar"), salt=revision_id)
         future = [
-            {**row, "id": f"revision:{revision_id}:{row['id']}"}
+            {**row, "source_id": row.get("source_id", row["id"]), "id": f"revision:{revision_id}:{row['id']}"}
             for row in revised["blocks"]
-            if parse(row["start"]) > now and row["flexibility"] != "locked"
+            if parse(row["start"]) > now
+            and row["flexibility"] != "locked"
+            and row.get("source_id", row["id"]) not in started_sources
         ]
-        suppressed = [
+        suppressed = {
             row["id"]
             for row in original["blocks"]
             if parse(row["start"]) > now
             and row["flexibility"] != "locked"
             and not row["id"].startswith("todo:")
-        ]
-        self.store.data.setdefault("future_revisions", {})[day.isoformat()] = {
-            "blocks": future,
-            "suppressed": suppressed,
+        }
+        future_ids = {row["id"] for row in future}
+        revisions[day.isoformat()] = {
+            "blocks": [*started, *future],
+            "suppressed": sorted(suppressed | already_suppressed),
+            "sampled_changes": [
+                *(
+                    change
+                    for change in previous.get("sampled_changes", [])
+                    if change["block_id"] in started_ids
+                ),
+                *(
+                    {**change, "block_id": f"revision:{revision_id}:{change['block_id']}"}
+                    for change in revised["sampled_changes"]
+                    if f"revision:{revision_id}:{change['block_id']}" in future_ids
+                ),
+            ],
         }
         self.event(
             "future_plan_refreshed", f"已重排 {day.isoformat()} 剩余的柔性空闲时段", now, revision=revision_id
@@ -530,11 +606,9 @@ class Engine:
         right = parse(end) if end else left + timedelta(hours=1)
         if left.tzinfo is None or right.tzinfo is None or right <= left:
             raise ValueError("需要有时区且结束晚于开始的时段")
-        if left < now or right > self.wall(
-            self.logical_date(now) + timedelta(days=1), f"{self.config.day_rollover_hour:02d}:00"
-        ):
-            raise ValueError("仅检查今日后续时段")
-        rows = self.effective_blocks(now)
+        if left < now or right > now + timedelta(days=7):
+            raise ValueError("仅检查未来七天内的时段")
+        rows = self.effective_blocks(now, right)
         conflicts = [row for row in rows if left < parse(row["end"]) and parse(row["start"]) < right]
         hard = [row for row in conflicts if row["flexibility"] == "locked" or not row.get("negotiable", True)]
         status = (
@@ -545,9 +619,12 @@ class Engine:
             else "free"
         )
         free = [
-            {"start": row["start"], "end": row["end"]}
+            {
+                "start": max(left, parse(row["start"])).isoformat(),
+                "end": min(right, parse(row["end"])).isoformat(),
+            }
             for row in rows
-            if row["flexibility"] == "open" and parse(row["end"]) > now
+            if row["flexibility"] == "open" and left < parse(row["end"]) and parse(row["start"]) < right
         ]
         return {"availability": status, "conflicts": conflicts, "free_windows": free}
 
@@ -607,7 +684,7 @@ class Engine:
         if lease is None:
             raise ValueError("租约不存在")
         # A valid send may finish shortly after the lease expires: actual receipt is the source of truth.
-        row = {"sent": bool(sent), "receipt_id": receipt_id, "lease_id": lease_id}
+        row = {"sent": bool(sent), "receipt_id": receipt_id, "lease_id": lease_id, "at": now.isoformat()}
         self.store.data["settlements"][lease_id] = row
         if sent:
             self.store.data["shared_at"][lease["stream_id"]] = now.isoformat()

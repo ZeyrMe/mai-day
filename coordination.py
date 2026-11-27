@@ -79,12 +79,13 @@ class Coordination:
             day = getattr(p.config.weights, block["flexibility"])
         if sleeping_silent:
             day = 0
-        elif p.config.low_energy_hint and p.config.low_energy_hint in state["anchor"]:
+        elif state.get("low_energy"):
             day *= p.config.weights.low_energy
         for stream, route in list(p.store.data["routes"].items()):
             if not route.get("group_id"):
                 await self.restore(stream)
                 continue
+            await p.check_observation(route.get("platform", "qq"), route["group_id"])
             is_obs = p.stream_observation(stream)
             if is_obs:
                 await self._apply_adjust(stream, 0.0)

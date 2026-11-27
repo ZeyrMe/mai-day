@@ -10,9 +10,21 @@ ROOT = Path(__file__).resolve().parents[1]
 
 def check_text_files():
     """Validate tracked text according to Git attributes, including checkout EOL."""
-    paths = subprocess.check_output(["git", "ls-files", "-z"], cwd=ROOT)
+    entries = subprocess.check_output(["git", "ls-files", "--stage", "-z"], cwd=ROOT)
+    paths = []
+    errors = []
+    for entry in entries.split(b"\0"):
+        if not entry:
+            continue
+        metadata, name = entry.split(b"\t", 1)
+        if metadata.startswith(b"160000 "):
+            errors.append(f"{name.decode()}: Git submodule entries are not supported in plugin packages")
+        else:
+            paths.append(name + b"\0")
     attributes = (
-        subprocess.check_output(["git", "check-attr", "-z", "--stdin", "text", "eol"], input=paths, cwd=ROOT)
+        subprocess.check_output(
+            ["git", "check-attr", "-z", "--stdin", "text", "eol"], input=b"".join(paths), cwd=ROOT
+        )
         .decode()
         .split("\0")
     )
@@ -20,7 +32,6 @@ def check_text_files():
     for index in range(0, len(attributes) - 1, 3):
         path, attribute, value = attributes[index : index + 3]
         settings.setdefault(path, {})[attribute] = value
-    errors = []
     for name, attrs in settings.items():
         path = ROOT / name
         if not path.is_file() or path.is_symlink() or attrs["text"] == "unset":

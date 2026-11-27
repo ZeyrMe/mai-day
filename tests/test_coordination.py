@@ -32,7 +32,7 @@ def test_block_local_jitter_zero_and_locked_negotiation_cannot_be_overridden(tmp
         ),
         module.Block(start="17:00", end="18:00", title="可挪", flexibility="soft", max_shift_minutes=0),
     ]
-    plan = p.engine.plan(p.engine.logical_date(p.engine.now()))
+    plan = p.engine.plan(p.engine.calendar_date(p.engine.now()))
     assert plan["blocks"][0]["start"].endswith("16:00:00+08:00")
     assert plan["blocks"][1]["start"].endswith("17:00:00+08:00")
     availability = p.engine.availability("2026-11-27T16:10:00+08:00", "2026-11-27T16:20:00+08:00")

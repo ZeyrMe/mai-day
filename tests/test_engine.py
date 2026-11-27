@@ -30,8 +30,9 @@ def test_restart_and_config_changes_do_not_rewrite_plan(engine):
     assert restarted.plan(date(2026, 11, 26)) == before
 
 
-def test_midnight_and_rollover_preserve_overnight_sleep(engine):
-    assert engine.logical_date(at("2026-11-27T02:00")) == date(2026, 11, 26)
+def test_natural_midnight_preserves_overnight_sleep(engine):
+    assert engine.calendar_date(at("2026-11-27T02:00")) == date(2026, 11, 27)
+    assert engine.state(at("2026-11-27T02:00"))["sleeping"]
     assert engine.state(at("2026-11-27T05:30"))["sleeping"]
     assert not engine.state(at("2026-11-27T10:00"))["sleeping"]
 
@@ -46,11 +47,54 @@ def test_locked_appointments_never_jitter(engine):
         assert datetime.fromisoformat(row["end"]) > datetime.fromisoformat(row["start"])
 
 
+def test_replanning_again_preserves_started_revised_blocks(engine):
+    day = date(2026, 11, 26)
+    first = engine.replan_future(day, at("2026-11-26T07:00"))
+    active = first[0]
+    now = datetime.fromisoformat(active["start"]) + timedelta(minutes=1)
+    engine.replan_future(day, now)
+    revision = engine.store.data["future_revisions"][day.isoformat()]
+    assert active in revision["blocks"]
+    assert [row for row in revision["blocks"] if row["source_id"] == active["source_id"]] == [active]
+
+
+def test_replan_does_not_reintroduce_an_original_block_already_in_progress(engine, monkeypatch):
+    day = date(2026, 11, 26)
+    plan = engine.plan(day)
+    block = next(row for row in plan["blocks"] if row["flexibility"] != "locked")
+    now = datetime.fromisoformat(block["start"]) + timedelta(minutes=1)
+    revised = {**block, "start": (now + timedelta(minutes=1)).isoformat()}
+    monkeypatch.setattr(engine, "draft", lambda *args, **kwargs: {"blocks": [revised], "sampled_changes": []})
+    assert not any(row["source_id"] == block["id"] for row in engine.replan_future(day, now))
+
+
 def test_append_only_events_are_idempotent(engine):
     now = engine.now()
     first = engine.event("test", "原计划", now, event_id="same")
     assert engine.event("test", "替换原计划", now, event_id="same") == first
     assert len(engine.store.data["events"]) == 1
+
+
+def test_daily_pruning_preserves_monotonic_revision_and_recent_state(engine):
+    now = at("2026-11-27T20:00")
+    engine.store.data["events"] = [
+        {"id": "old", "at": "2026-11-01T12:00:00+08:00"},
+        {"id": "recent", "at": now.isoformat()},
+    ]
+    engine.store.data["manual"] = [
+        {"id": "old", "end": "2026-11-01T13:00:00+08:00"},
+        {"id": "recent", "end": "2026-11-28T13:00:00+08:00"},
+    ]
+    engine.store.data["settlements"]["old"] = {"at": "2026-11-01T12:00:00+08:00"}
+    engine.store.data["settlements"]["recent"] = {"at": now.isoformat()}
+    engine.prune_history(now)
+    assert [row["id"] for row in engine.store.data["events"]] == ["recent"]
+    assert [row["id"] for row in engine.store.data["manual"]] == ["recent"]
+    assert "old" not in engine.store.data["settlements"]
+    assert "recent" in engine.store.data["settlements"]
+    revision = engine.event_revision
+    engine.event("test", "new", now)
+    assert engine.event_revision == revision + 1
 
 
 def test_todos_only_self_or_mutual_and_locked_conflicts_are_visible(engine):

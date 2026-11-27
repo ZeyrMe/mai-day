@@ -670,7 +670,7 @@ class Config(PluginConfigBase):
         default=5,
         ge=0,
         le=23,
-        description="逻辑日底稿生成参考小时",
+        description="仅兼容旧配置，运行时按本地自然日。",
         json_schema_extra={"label": "作息换日点", "hidden": True},
     )
     window_days: int = Field(
@@ -819,7 +819,7 @@ class Config(PluginConfigBase):
         description="按模板名称自定义工作日、周末与特定星期几的作息块。",
         json_schema_extra={
             "label": "作息模板明细",
-            "hint": "可展开修改 4 套预设里每块起止时间（HH:MM）、刚度（locked/soft/open）与是否睡眠时段；变更会在下一逻辑日底稿生效。",
+            "hint": "可展开修改 4 套预设里每块起止时间（HH:MM）、刚度（locked/soft/open）与是否睡眠时段；变更会在对应自然日底稿生效。",
         },
     )
     volatility_profiles: list[VolatilityDef] = Field(
@@ -897,6 +897,16 @@ class Config(PluginConfigBase):
         default="，有点犯困",
         description="午后精力下降时附上的小状态。",
         json_schema_extra={"label": "犯困轻提示", "hint": "开启精力起伏时午后时段拼接的轻提示。"},
+    )
+    low_energy_start: str = Field(
+        default="13:00",
+        description="低精力氛围提示的开始时间，与午觉开关分离。",
+        json_schema_extra={"label": "低精力开始时间", "placeholder": "13:00"},
+    )
+    low_energy_end: str = Field(
+        default="15:00",
+        description="低精力氛围提示的结束时间，与午觉开关分离。",
+        json_schema_extra={"label": "低精力结束时间", "placeholder": "15:00"},
     )
     greeting_instruction: str = Field(
         default="顺着当下状态和当前会话平时的说话风格，随口说一句自然的{kind}，别像播报也不列条目。",
