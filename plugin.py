@@ -5,7 +5,7 @@ import contextlib
 import hashlib
 import html
 import json
-from datetime import timedelta
+from datetime import date, timedelta
 
 from maibot_sdk import API, Command, HookHandler, MaiBotPlugin, Tool
 from maibot_sdk.config_widgets import ConfigWidget, ConfigWidgetState
@@ -724,13 +724,136 @@ class Plugin(EcosystemMixin, MaiBotPlugin):
         await self.command_response("临时唤醒已生效", stream_id)
         return True, "临时唤醒已生效", 2
 
-    async def wake_temporarily(self):
+    async def wake_temporarily(self, minutes=None):
         now = self.engine.now()
-        until = now + timedelta(minutes=self.config.wake_minutes)
+        duration = self.config.wake_minutes if minutes is None else max(5, min(240, int(minutes)))
+        until = now + timedelta(minutes=duration)
         self.store.data.update(wake_until=until.isoformat(), awake_since=now.isoformat())
         self.engine.event("admin_wake", f"保持清醒到 {until.strftime('%H:%M')}", now)
         await self.sync_frequency()
         await self.store.commit()
+        return until.isoformat()
+
+    @API("panel_snapshot", public=True, version="1")
+    async def api_panel_snapshot(self, date: str = "", **kwargs):
+        if not self.engine or not self.store:
+            return result({"enabled": bool(self.config.enabled), "ready": False})
+        now = self.engine.now()
+        today = self.engine.calendar_date(now)
+        state = self.engine.state(now)
+        blocks = [
+            row
+            for row in self.engine.effective_blocks(now)
+            if row["start"][:10] == today.isoformat() or row["end"][:10] == today.isoformat()
+        ]
+        week = self.config.preset_map[self.config.preset]
+
+        def serialize_block(b):
+            return {
+                "start": b.start,
+                "end": b.end,
+                "title": b.title,
+                "flexibility": b.flexibility,
+                "sleeping": b.sleeping,
+            }
+
+        week_template = {
+            "weekdays": [serialize_block(b) for b in week.weekdays],
+            "weekend": [serialize_block(b) for b in week.weekend],
+            "overrides": {str(ov.weekday): [serialize_block(b) for b in ov.blocks] for ov in week.overrides},
+        }
+        events = list(self.store.data.get("events", []))[-30:]
+        catchup = [
+            {
+                "stream_id": stream,
+                "messages_read": int(info.get("messages_read", 0)),
+                "truncated": bool(info.get("truncated")),
+            }
+            for stream, info in self.coordination.status.items()
+        ]
+        frequency = [
+            {"stream_id": stream, "original": float(val[0]), "current": float(val[1])}
+            for stream, val in self.coordination.owned.items()
+        ]
+        share_allowed = (
+            bool(self.config.enabled)
+            and not state["sleeping"]
+            and state["current_block"]["flexibility"] == "open"
+        )
+        share_reason = (
+            "disabled"
+            if not self.config.enabled
+            else "sleeping"
+            if state["sleeping"]
+            else "open"
+            if state["current_block"]["flexibility"] == "open"
+            else "busy"
+        )
+        return result(
+            {
+                "ready": True,
+                "enabled": bool(self.config.enabled),
+                "preset": self.config.preset,
+                "volatility_level": self.config.volatility_level,
+                "timezone": self.config.timezone,
+                "now": now.isoformat(),
+                "calendar_date": today.isoformat(),
+                "state": state,
+                "effective_blocks": blocks,
+                "week_template": week_template,
+                "events": events,
+                "catchup": catchup,
+                "frequency": frequency,
+                "share_window": {"allowed": share_allowed, "reason": share_reason},
+                "wake_until": str(self.store.data.get("wake_until") or ""),
+                "sleep_debt_minutes": int(round(self.store.data.get("sleep_debt_minutes", 0))),
+            }
+        )
+
+    @API("panel_action", public=True, version="1")
+    async def api_panel_action(self, action: str, payload: dict | None = None, **kwargs):
+        if not self.engine or not self.store:
+            return result(error="作息引擎尚未就绪")
+        data = dict(payload or {})
+        now = self.engine.now()
+        try:
+            if action == "wake_now":
+                minutes = data.get("minutes")
+                until = await self.wake_temporarily(minutes=minutes)
+                return result({"wake_until": until})
+            if action == "replan_future":
+                today = self.engine.calendar_date(now)
+                future = self.engine.replan_future(today, now)
+                await self.store.commit()
+                return result({"rearranged": len(future)})
+            if action == "add_manual":
+                title = str(data.get("title") or "").strip()[:80]
+                if not title:
+                    raise ValueError("活动名称不能为空")
+                day_raw = str(data.get("day") or "").strip()
+                target_day = date.fromisoformat(day_raw) if day_raw else self.engine.calendar_date(now)
+                flex = str(data.get("flexibility") or "locked")
+                if flex not in ("locked", "soft", "open"):
+                    raise ValueError("日程类型应为 locked / soft / open")
+                block = Block(
+                    start=str(data.get("start") or ""),
+                    end=str(data.get("end") or ""),
+                    title=title,
+                    flexibility=flex,
+                )
+                row = self.engine.add_manual(block, now, day=target_day)
+                await self.store.commit()
+                return result({"block": row})
+            if action == "add_note":
+                text = str(data.get("text") or "").strip()[:300]
+                if not text:
+                    raise ValueError("动态内容不能为空")
+                row = self.engine.event("self_note", text, now, source="panel")
+                await self.store.commit()
+                return result({"event": row})
+            return result(error=f"未知操作: {action}")
+        except (TypeError, ValueError, KeyError) as exc:
+            return result(error=str(exc))
 
 
 def create_plugin():
