@@ -44,5 +44,13 @@
     ]
   },
   "changelog": "CHANGELOG.md",
-  "plugin_type": "automation"
+  "plugin_type": "automation",
+  "display": {
+    "icon": {
+      "type": "local",
+      "value": "assets/icon.png",
+      "fallback": "sun",
+      "background": "#FCF8EE"
+    }
+  }
 }
