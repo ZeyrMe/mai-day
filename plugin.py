@@ -271,6 +271,7 @@ class Plugin(EcosystemMixin, MaiBotPlugin):
         state = self.engine.state()
         stream = str(kwargs.get("session_id") or "")
         if (state["sleeping"] and self.config.sleep_silence) or self.stream_observation(stream):
+            await self.coordination.silence_stream(stream)
             kwargs["tool_definitions"] = [
                 tool
                 for tool in kwargs.get("tool_definitions", [])

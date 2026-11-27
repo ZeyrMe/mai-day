@@ -79,8 +79,10 @@ async def test_small_catchup_needs_no_model_and_frequency_restores_only_owned_va
             api=SimpleNamespace(get=AsyncMock(return_value=None)),
             llm=SimpleNamespace(generate=AsyncMock()),
             frequency=SimpleNamespace(
-                get_adjust=AsyncMock(return_value={"success": True, "value": 0.4}),
-                set_adjust=AsyncMock(return_value={"success": True}),
+                get_adjust=AsyncMock(
+                    side_effect=[{"success": True, "value": value} for value in (0.4, 1, 1)]
+                ),
+                set_adjust=AsyncMock(return_value=True),
             ),
         )
     )
@@ -121,7 +123,7 @@ async def test_sleep_silence_zeros_group_even_when_weights_disabled_and_restores
 
     async def set_adjust(stream, value):
         current["val"] = value
-        return {"success": True}
+        return True
 
     p._set_context(
         SimpleNamespace(

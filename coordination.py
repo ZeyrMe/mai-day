@@ -36,15 +36,16 @@ class Coordination:
         ctx = self.plugin.ctx
         return await yield_peer(ctx, "mai-insights", stream) and await yield_peer(ctx, "mai-circle", stream)
 
-    async def _apply_adjust(self, stream, desired):
+    async def _apply_adjust(self, stream, desired, *, revision=None):
         p = self.plugin
-        if await self.lease.apply(p.ctx, stream, desired, handoff=self.take_frequency):
+        if await self.lease.apply(p.ctx, stream, desired, handoff=self.take_frequency, revision=revision):
             p.store.data.setdefault("frequency_adjust", {})[stream] = desired
             return True
         return False
 
     async def silence_stream(self, stream):
         p = self.plugin
+        revision = self.lease.revision
         if not stream or not p.config.enabled:
             return False
         route = p.store.data["routes"].get(stream, {})
@@ -64,7 +65,7 @@ class Coordination:
         if prior and prior[1] == 0:
             return True
         with contextlib.suppress(Exception):
-            return await self._apply_adjust(stream, 0.0)
+            return await self._apply_adjust(stream, 0.0, revision=revision)
         return False
 
     async def frequency(self):
