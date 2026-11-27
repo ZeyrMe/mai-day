@@ -204,7 +204,7 @@ class Volatility(PluginConfigBase):
         json_schema_extra={"label": "时间抖动分钟"},
     )
     energy: bool = Field(
-        default=False, description="是否开启午后低精力犯困提示。", json_schema_extra={"label": "启用精力起伏"}
+        default=False, description="是否开启每日低精力犯困提示。", json_schema_extra={"label": "启用精力起伏"}
     )
     sleep_debt: bool = Field(
         default=False,
@@ -895,8 +895,11 @@ class Config(PluginConfigBase):
     )
     low_energy_hint: str = Field(
         default="，有点犯困",
-        description="午后精力下降时附上的小状态。",
-        json_schema_extra={"label": "犯困轻提示", "hint": "开启精力起伏时午后时段拼接的轻提示。"},
+        description="处于低精力犯困时段时附上的小状态。",
+        json_schema_extra={
+            "label": "犯困轻提示",
+            "hint": "开启精力起伏时，在下方设定的犯困时段内拼接的轻提示。",
+        },
     )
     low_energy_start: str = Field(
         default="13:00",
