@@ -9,6 +9,13 @@
 ![Standalone](https://img.shields.io/badge/独立运行-支持-blue)
 ![License](https://img.shields.io/badge/License-MIT-lightgrey)
 
+| 项目 | 说明 |
+|---|---|
+| 当前版本 | `0.2.0` |
+| 兼容范围 | MaiBot `1.4.8+` / SDK `2.23.0` |
+| 额外依赖 | 无额外第三方依赖 |
+| 问题反馈 | [GitHub Issues](https://github.com/ZeyrMe/mai-day/issues) |
+
 ## 功能介绍
 
 - **灵活的日常作息**：内置学生党、上班族、夜猫子与自定义 4 套周模板；日程块区分固定（`locked`）、常规（`soft`）与空闲（`open`），支持按波动档位产生自然的早晚浮动与午睡。
@@ -23,9 +30,20 @@
 
 ## 如何使用
 
-1. 若之前装过旧版 `mai-life`，先将其禁用；将 `mai-day/` 放入宿主 `plugins/` 目录并重启。
+1. **安装插件**（无额外第三方依赖，二选一即可）：
+   - 从 MaiBot WebUI 插件市场搜索 **麦的一天** 一键安装，或直接克隆到宿主 `plugins/` 目录并重启：
+     ```bash
+     cd /path/to/MaiBot/plugins
+     git clone https://github.com/ZeyrMe/mai-day.git
+     ```
 2. 打开 **麦的一天** 配置页，选择 **作息模板**、**作息波动**（推荐 `natural`）并保持 **夜间安静** 开启。
 3. 如需设置一直静音学习的观察群或主动早晚安对象，展开高级设置填写 **纯观察静默群** 与 **主动问候目标**；点击顶部 **刷新今日时间线图** 可预览今日安排。
+
+## 使用前注意
+
+- **与旧版 `mai-life` 互斥**：若此前装过旧版 `maibot-community.mai-life`（或 `MaiLifeSuite` 中的日程模块），请先在插件管理中禁用旧插件，避免两个日程插件同时修改发言频率或注入重复日程。本插件不会读取或修改旧插件数据。
+- **夜间安静机制**：睡眠时段内本插件通过将群聊发言频率调整为 `0.0` 来停止后台触发思考，但群消息接收与记忆学习全程继续；私聊场景由于宿主不应用频率调整，会由发送拦截确保夜间保持安静。
+- **管理员权限**：`/日程` 与 `/唤醒` 命令需要管理员权限，可将 QQ 号填入本插件或 `mai-circle` 的 `admins`（两处均留空时仅可通过 WebUI 控制台的 **临时唤醒** 按钮操作）。
 
 <details>
 <summary>config.toml 配置示例</summary>
@@ -87,3 +105,12 @@ python3.13 -m venv .venv
 ```
 
 </details>
+
+## 同系列插件
+
+- [麦设（mai-profile）](https://github.com/ZeyrMe/mai-profile) — 一个更加灵活的麦麦人设扩展
+- [群关系（mai-circle）](https://github.com/ZeyrMe/mai-circle) — 可以自定义的人物标识和好感度系统
+- [今天是什么日子（mai-calendar）](https://github.com/ZeyrMe/mai-calendar) — 为麦麦提供日历、节假日与待办事项支持
+- [更好的搜索（better-search）](https://github.com/ZeyrMe/better-search) — 更自然的搜索，以及更丰富的搜索配置与网页抓取
+- [麦麦见闻（mai-insights）](https://github.com/ZeyrMe/mai-insights) — 订阅资讯与群聊话题，支持主动分享与聊天总结
+- [麦的一天（mai-day）](https://github.com/ZeyrMe/mai-day) — 为麦麦提供日常作息、日程安排与夜间安静控制

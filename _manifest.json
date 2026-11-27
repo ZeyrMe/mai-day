@@ -2,15 +2,18 @@
   "manifest_version": 2,
   "id": "zeyr.mai-day",
   "version": "0.2.0",
-  "name": "麦的一天",
+  "name": "麦的一天 · 麦麦日常作息与日程",
   "description": "为麦麦提供日常作息、日程安排与夜间安静控制",
   "author": {
     "name": "zeyr",
-    "url": "https://github.com/zeyr"
+    "url": "https://github.com/ZeyrMe"
   },
   "license": "MIT",
   "urls": {
-    "repository": "https://github.com/zeyr/mai-day"
+    "repository": "https://github.com/ZeyrMe/mai-day",
+    "homepage": "https://github.com/ZeyrMe/mai-day",
+    "documentation": "https://github.com/ZeyrMe/mai-day/blob/main/README.md",
+    "issues": "https://github.com/ZeyrMe/mai-day/issues"
   },
   "host_application": {
     "min_version": "1.4.8",
@@ -35,8 +38,11 @@
     "config.get"
   ],
   "i18n": {
-    "default_locale": "zh-CN"
+    "default_locale": "zh-CN",
+    "supported_locales": [
+      "zh-CN"
+    ]
   },
   "changelog": "CHANGELOG.md",
-  "plugin_type": "chat"
+  "plugin_type": "automation"
 }
