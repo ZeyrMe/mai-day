@@ -900,13 +900,21 @@ class Config(PluginConfigBase):
     )
     low_energy_start: str = Field(
         default="13:00",
-        description="低精力氛围提示的开始时间，与午觉开关分离。",
-        json_schema_extra={"label": "低精力开始时间", "placeholder": "13:00"},
+        description="开启精力起伏时，每天容易犯困时段的开始时间（24 小时制 HH:MM）。",
+        json_schema_extra={
+            "label": "犯困开始时间",
+            "placeholder": "13:00",
+            "hint": "填 24 小时制时间，例如 13:00；当前波动档位开启精力起伏时生效。",
+        },
     )
     low_energy_end: str = Field(
         default="15:00",
-        description="低精力氛围提示的结束时间，与午觉开关分离。",
-        json_schema_extra={"label": "低精力结束时间", "placeholder": "15:00"},
+        description="开启精力起伏时，每天容易犯困时段的结束时间（24 小时制 HH:MM）。",
+        json_schema_extra={
+            "label": "犯困结束时间",
+            "placeholder": "15:00",
+            "hint": "填 24 小时制时间，例如 15:00；支持跨午夜时段。",
+        },
     )
     greeting_instruction: str = Field(
         default="顺着当下状态和当前会话平时的说话风格，随口说一句自然的{kind}，别像播报也不列条目。",

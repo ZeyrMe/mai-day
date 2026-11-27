@@ -61,7 +61,7 @@ class Plugin(EcosystemMixin, MaiBotPlugin):
         return (
             f"作息模板：{preset_labels.get(self.config.preset, self.config.preset)} · 波动感：{vol_labels.get(self.config.volatility_level, self.config.volatility_level)}\n"
             f"当下状态：{phase}（正在「{title}」） · 昨晚累积睡眠债：{debt} 分钟\n"
-            "私聊睡眠会拦截回复，宿主仍可能运行规划。"
+            "私聊睡觉时会拦截回复不发消息，但收到私聊仍会消耗一次模型判断。"
         )
 
     async def on_load(self):
@@ -549,7 +549,7 @@ class Plugin(EcosystemMixin, MaiBotPlugin):
             "regenerate_plan": ConfigWidgetState(disabled=not self.engine),
             "catchup_status": ConfigWidgetState(
                 image=self.timeline_image,
-                text=f"醒来爬楼：{catchup_text}\n群聊频率：{freq_text}\n私聊睡眠会拦截回复，宿主仍可能进行思考。"[
+                text=f"醒来爬楼：{catchup_text}\n群聊频率：{freq_text}\n私聊睡觉时会拦截回复不发消息，但收到私聊仍会消耗一次模型判断。"[
                     :2000
                 ],
             ),
