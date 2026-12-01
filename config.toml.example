@@ -99,7 +99,7 @@ enabled = false
 model_task = ""
 min_block_minutes = 45
 timeout_seconds = 30
-instruction = "根据材料补写已结束时段的平实经过。遵守人设与原意图；联动事件是事实，意图不等于已完成；无证据时只写笼统日常，不编造具体人物、地点、成果或聊天内容。不泄露其他会话资料。仅返回严格 JSON：{{\"summary\":\"不超过80字的经过\",\"mood\":\"可选心情\"}}。材料：{material}"
+instruction = "根据材料补写已结束时段的平实经过。贴合人设与原意图，写出自然日常感；联动事件是事实，意图不等于已完成；无具体事件时可写顺其自然的日常状态，不捏造未发生的约定或他人对话，不泄露其他会话内容。仅返回严格 JSON：{{\"summary\":\"不超过80字的经过\",\"mood\":\"可选心情\"}}。材料：{material}"
 
 [[presets]]
 overrides = []
@@ -433,6 +433,109 @@ reply_weight = -1
 [[presets.weekend]]
 start = "02:00"
 end = "11:00"
+title = "睡觉"
+flexibility = "soft"
+sleeping = true
+max_shift_minutes = -1
+negotiable = true
+reply_weight = -1
+
+[[presets]]
+overrides = []
+name = "relaxed"
+[[presets.weekdays]]
+start = "10:00"
+end = "12:00"
+title = "起床与早午饭"
+flexibility = "soft"
+sleeping = false
+max_shift_minutes = -1
+negotiable = true
+reply_weight = -1
+
+[[presets.weekdays]]
+start = "12:00"
+end = "18:00"
+title = "自由安排"
+flexibility = "open"
+sleeping = false
+max_shift_minutes = -1
+negotiable = true
+reply_weight = -1
+
+[[presets.weekdays]]
+start = "18:00"
+end = "19:30"
+title = "晚饭与散步"
+flexibility = "soft"
+sleeping = false
+max_shift_minutes = -1
+negotiable = true
+reply_weight = -1
+
+[[presets.weekdays]]
+start = "19:30"
+end = "00:30"
+title = "自由安排"
+flexibility = "open"
+sleeping = false
+max_shift_minutes = -1
+negotiable = true
+reply_weight = -1
+
+[[presets.weekdays]]
+start = "00:30"
+end = "10:00"
+title = "睡觉"
+flexibility = "soft"
+sleeping = true
+max_shift_minutes = -1
+negotiable = true
+reply_weight = -1
+
+[[presets.weekend]]
+start = "10:00"
+end = "12:00"
+title = "起床与早午饭"
+flexibility = "soft"
+sleeping = false
+max_shift_minutes = -1
+negotiable = true
+reply_weight = -1
+
+[[presets.weekend]]
+start = "12:00"
+end = "18:00"
+title = "自由安排"
+flexibility = "open"
+sleeping = false
+max_shift_minutes = -1
+negotiable = true
+reply_weight = -1
+
+[[presets.weekend]]
+start = "18:00"
+end = "19:30"
+title = "晚饭与散步"
+flexibility = "soft"
+sleeping = false
+max_shift_minutes = -1
+negotiable = true
+reply_weight = -1
+
+[[presets.weekend]]
+start = "19:30"
+end = "00:30"
+title = "自由安排"
+flexibility = "open"
+sleeping = false
+max_shift_minutes = -1
+negotiable = true
+reply_weight = -1
+
+[[presets.weekend]]
+start = "00:30"
+end = "10:00"
 title = "睡觉"
 flexibility = "soft"
 sleeping = true

@@ -2,10 +2,36 @@
 
 import asyncio
 import json
+import re
 from datetime import timedelta
 
 from .engine import parse
 from .runtime import optional_api, render
+
+
+def parse_json_object(raw: str) -> dict:
+    text = str(raw or "").strip()
+    if text.startswith("```"):
+        text = re.sub(r"^```[a-zA-Z0-9_-]*\s*\n?", "", text)
+        text = re.sub(r"\n?```\s*$", "", text).strip()
+    data = json.loads(text)
+    if not isinstance(data, dict):
+        raise ValueError("模型输出须为 JSON 对象")
+    return data
+
+
+def truncate_summary(text: str, limit: int = 80) -> str:
+    clean = str(text or "").strip()
+    if not clean:
+        raise ValueError("故事摘要不能为空")
+    if len(clean) <= limit:
+        return clean
+    clipped = clean[:limit]
+    for mark in ("。", "！", "？", "；", ".", "!", "?", ";"):
+        idx = clipped.rfind(mark)
+        if idx >= limit // 2:
+            return clipped[: idx + 1].strip()
+    return clipped.rstrip("，,、 ")
 
 
 class NarrativeMixin:
@@ -76,8 +102,22 @@ class NarrativeMixin:
             if block["start"] <= row["at"] <= block["end"]
             and row.get("kind") in ("shared", "self_note", "calendar_updated")
         ]
-        # Cross-chat event text is private to that conversation; only expose its kind.
-        events = [{"kind": row["kind"], "at": row["at"]} for row in events]
+        # Cross-chat event text is private to that conversation; only expose panel self_notes and public shares.
+        events = [
+            {
+                "kind": row["kind"],
+                "at": row["at"],
+                **(
+                    {"text": str(row.get("text") or "")[:120]}
+                    if (
+                        row.get("kind") == "shared"
+                        or (row.get("kind") == "self_note" and not row.get("stream_id"))
+                    )
+                    else {}
+                ),
+            }
+            for row in events
+        ]
         routes = self.store.data.get("routes", {}).values()
         material = {
             "background": await self.narrative_background(),
@@ -102,18 +142,16 @@ class NarrativeMixin:
                 render(cfg.instruction, material=json.dumps(material, ensure_ascii=False)),
                 model=cfg.model_task,
             )
-        data = json.loads(str(response.get("response") or response.get("text") or ""))
-        if (
-            not isinstance(data, dict)
-            or not isinstance(data.get("summary"), str)
-            or not 1 <= len(data["summary"].strip()) <= 80
-        ):
-            raise ValueError("故事输出须为 JSON，summary 为1至80字")
+        data = parse_json_object(response.get("response") or response.get("text") or "")
+        raw_summary = data.get("summary")
+        if not isinstance(raw_summary, str):
+            raise ValueError("故事输出须为 JSON，summary 为字符串")
+        summary = truncate_summary(raw_summary, 80)
         story = {
             "block_id": key,
             "start": block["start"],
             "end": block["end"],
-            "summary": data["summary"].strip(),
+            "summary": summary,
             "mood": str(data.get("mood") or "")[:30],
             "locked_by_user": False,
         }
@@ -128,10 +166,10 @@ class NarrativeMixin:
 
     async def backfill_stories(self):
         cfg = self.config.story_backfill
-        if not cfg.enabled:
+        if not self.story_backfill_enabled():
             return
         for event in list(self.store.data["events"]):
-            if not self.config.enabled or not self.config.story_backfill.enabled:
+            if not self.config.enabled or not self.story_backfill_enabled():
                 return
             block = event.get("block", {})
             key = block.get("id")

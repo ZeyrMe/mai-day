@@ -1,4 +1,7 @@
+import asyncio
+from datetime import datetime, timedelta
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import pytest
 from test_mai_day.engine import Engine, initial_state
@@ -47,3 +50,98 @@ async def test_panel_snapshot_and_actions(plugin_class, tmp_path):
 
     bad = await plugin.api_panel_action("unknown_op", {})
     assert bad["success"] is False
+
+
+@pytest.mark.asyncio
+async def test_panel_runtime_schedule_scope_and_async_story(plugin_class, tmp_path):
+    plugin = plugin_class()
+    plugin.set_plugin_config({"plugin": {"config_version": "0.2.0"}, "enabled": False, "preset": "worker"})
+    plugin.store = StateFile(tmp_path / "life.json", initial_state())
+    plugin.engine = Engine(plugin.config, plugin.store)
+    plugin.engine.now = lambda: datetime.fromisoformat("2026-12-01T18:00:00+08:00")
+    plugin._set_context(
+        SimpleNamespace(
+            api=SimpleNamespace(get=AsyncMock(return_value=None)),
+            config=SimpleNamespace(get=AsyncMock(return_value={"value": "松弛人设"})),
+            llm=SimpleNamespace(generate=AsyncMock(return_value={"response": '{"summary":"晚间在休息。"}'})),
+            frequency=SimpleNamespace(get_adjust=AsyncMock(return_value={"success": False})),
+            logger=SimpleNamespace(warning=lambda *a: None),
+        )
+    )
+
+    saved = await plugin.api_panel_action(
+        "save_schedule",
+        {
+            "preset": "relaxed",
+            "daily_polish_enabled": True,
+            "story_backfill_enabled": True,
+            "week_template": {
+                "weekdays": [
+                    {
+                        "start": "10:00",
+                        "end": "23:00",
+                        "title": "宅家摸鱼",
+                        "flexibility": "open",
+                        "sleeping": False,
+                    },
+                    {
+                        "start": "23:00",
+                        "end": "10:00",
+                        "title": "睡觉",
+                        "flexibility": "soft",
+                        "sleeping": True,
+                    },
+                ],
+                "weekend": [
+                    {
+                        "start": "10:00",
+                        "end": "23:00",
+                        "title": "周末躺平",
+                        "flexibility": "open",
+                        "sleeping": False,
+                    },
+                    {
+                        "start": "23:00",
+                        "end": "10:00",
+                        "title": "睡觉",
+                        "flexibility": "soft",
+                        "sleeping": True,
+                    },
+                ],
+            },
+        },
+    )
+    assert saved["success"] is True
+    assert plugin.engine.active_preset() == "relaxed"
+    assert plugin.engine.active_week().weekdays[0].title == "宅家摸鱼"
+    assert plugin.daily_polish_enabled() is True
+    assert plugin.story_backfill_enabled() is True
+
+    scoped = await plugin.api_panel_action(
+        "set_group_scope",
+        {"platform": "qq", "group_id": "123456", "rule": "exclude", "observation": True},
+    )
+    assert scoped["success"] is True
+    assert plugin.observation("qq", "123456") is True
+    assert await plugin.target_in_scope("qq", group_id="123456") is False
+
+    plugin.config.enabled = True
+    ended_at = plugin.engine.now() - timedelta(hours=1)
+    plugin.engine.event(
+        "block_end",
+        "宅家摸鱼",
+        plugin.engine.now(),
+        block={
+            "id": "2026-12-01:story1",
+            "start": (ended_at - timedelta(hours=1)).isoformat(),
+            "end": ended_at.isoformat(),
+            "title": "宅家摸鱼",
+            "flexibility": "open",
+            "sleeping": False,
+        },
+    )
+    triggered = await plugin.api_panel_action("generate_story", {"block_id": "2026-12-01:story1"})
+    assert triggered["success"] is True
+    assert triggered["data"]["running"] is True
+    await asyncio.gather(*list(plugin.story_jobs.values()))
+    assert plugin.store.data["block_stories"]["2026-12-01:story1"]["summary"] == "晚间在休息。"

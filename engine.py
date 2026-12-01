@@ -8,7 +8,7 @@ import uuid
 from datetime import date, datetime, time, timedelta
 from zoneinfo import ZoneInfo
 
-from .config_models import Block, Config
+from .config_models import Block, Config, Week, presets
 from .runtime import StateFile, render
 
 
@@ -36,6 +36,38 @@ class Engine:
     def __init__(self, config: Config, store: StateFile):
         self.config, self.store = config, store
         self.zone = ZoneInfo(config.timezone)
+
+    def runtime_overrides(self) -> dict:
+        raw = self.store.data.get("runtime_overrides")
+        return raw if isinstance(raw, dict) else {}
+
+    def active_preset(self) -> str:
+        preset = str(self.runtime_overrides().get("preset") or "").strip()
+        defaults = {p.name: p for p in presets()}
+        if preset and (preset in self.config.preset_map or preset in defaults):
+            return preset
+        return self.config.preset
+
+    def active_week(self) -> Week:
+        custom = self.runtime_overrides().get("week_template")
+        if isinstance(custom, dict) and (custom.get("weekdays") or custom.get("weekend")):
+            return Week.model_validate(custom)
+        name = self.active_preset()
+        defaults = {p.name: p for p in presets()}
+        return self.config.preset_map.get(name) or defaults[name]
+
+    def is_group_observed(self, platform: str, group_id: str) -> bool:
+        if not group_id:
+            return False
+        overrides = self.runtime_overrides().get("observation_overrides")
+        if isinstance(overrides, dict):
+            key = f"{platform}:{group_id}"
+            if key in overrides:
+                return bool(overrides[key])
+        return any(
+            target.platform == platform and target.group_id == group_id
+            for target in self.config.passive_observation_groups
+        )
 
     def now(self):
         return datetime.now(self.zone)
@@ -145,7 +177,8 @@ class Engine:
     def draft(self, day, context=None, todos=None, *, salt=""):
         key = day.isoformat()
         data = self.store.data
-        week = self.config.preset_map[self.config.preset]
+        preset_name = self.active_preset()
+        week = self.active_week()
         weekend = (context or {}).get("is_workday") is False
         if (context or {}).get("is_workday") is None:
             weekend = day.weekday() >= 5
@@ -248,7 +281,7 @@ class Engine:
         return {
             "calendar_date": key,
             "generated_at": self.now().isoformat(),
-            "preset": self.config.preset,
+            "preset": preset_name,
             "volatility_level": self.config.volatility_level,
             "blocks": sorted(rows, key=lambda row: row["start"]),
             "sampled_changes": changes,
@@ -622,7 +655,7 @@ class Engine:
             raise ValueError("检查未来365天内、长度不超过7天的时段")
         if right > now + timedelta(days=7):
             contexts = contexts or {}
-            week = self.config.preset_map[self.config.preset]
+            week = self.active_week()
             rows = []
             for offset in range(
                 -1, (right.astimezone(self.zone).date() - left.astimezone(self.zone).date()).days + 1
@@ -708,12 +741,7 @@ class Engine:
             return False, "missing_stream"
         state = self.state(now)
         route = self.store.data["routes"].get(stream_id, {})
-        observed = any(
-            target.platform == route.get("platform")
-            and target.group_id
-            and target.group_id == route.get("group_id")
-            for target in self.config.passive_observation_groups
-        )
+        observed = self.is_group_observed(str(route.get("platform") or ""), str(route.get("group_id") or ""))
         if observed:
             return False, "observation_only"
         if not self.config.enabled:

@@ -11,11 +11,11 @@ from maibot_sdk import API, Command, HookHandler, MaiBotPlugin, Tool
 from maibot_sdk.config_widgets import ConfigWidget, ConfigWidgetState
 from maibot_sdk.types import HookOrder, ToolParameterInfo
 
-from .config_models import Block, Config
+from .config_models import Block, Config, Week, presets
 from .coordination import Coordination
 from .ecosystem import ChatIdentity, EcosystemMixin
 from .engine import Engine, initial_state, parse
-from .narrative import NarrativeMixin
+from .narrative import NarrativeMixin, parse_json_object
 from .runtime import StateFile, identity, inject, optional_api, render, result, send_receipt, send_succeeded
 
 
@@ -53,18 +53,69 @@ class Plugin(NarrativeMixin, EcosystemMixin, MaiBotPlugin):
         self.widget_task = None
         self.own_user_id = ""
         self.story_task = None
+        self.story_jobs: dict[str, asyncio.Task] = {}
+        self.story_job_errors: dict[str, str] = {}
+
+    def daily_polish_enabled(self) -> bool:
+        overrides = self.engine.runtime_overrides() if self.engine else {}
+        if isinstance(overrides.get("daily_polish_enabled"), bool):
+            return bool(overrides["daily_polish_enabled"])
+        return bool(self.config.daily_polish.enabled)
+
+    def story_backfill_enabled(self) -> bool:
+        overrides = self.engine.runtime_overrides() if self.engine else {}
+        if isinstance(overrides.get("story_backfill_enabled"), bool):
+            return bool(overrides["story_backfill_enabled"])
+        return bool(self.config.story_backfill.enabled)
+
+    def effective_observation_groups(self) -> list[dict]:
+        items: dict[tuple[str, str], dict] = {}
+        for row in self.config.passive_observation_groups:
+            if row.group_id:
+                items[(row.platform, row.group_id)] = row.model_dump()
+        overrides = self.engine.runtime_overrides().get("observation_overrides", {}) if self.engine else {}
+        if isinstance(overrides, dict):
+            for raw_key, enabled in overrides.items():
+                if ":" not in raw_key:
+                    continue
+                platform, group_id = raw_key.split(":", 1)
+                if not group_id:
+                    continue
+                if enabled:
+                    items[(platform, group_id)] = {"platform": platform, "group_id": group_id}
+                else:
+                    items.pop((platform, group_id), None)
+        return list(items.values())
+
+    async def _run_story_job(self, block: dict):
+        key = block["id"]
+        try:
+            await self.generate_block_story(block)
+            self.story_job_errors.pop(key, None)
+        except Exception as exc:
+            self.story_job_errors[key] = str(exc)[:120] or type(exc).__name__
+            self.ctx.logger.warning("面板手动补写阶段故事失败：%s", exc)
+        finally:
+            self.story_jobs.pop(key, None)
 
     def console_text(self):
         if not self.config.enabled:
             return self.setup_hint
-        preset_labels = {"student": "学生党", "worker": "上班族", "night_owl": "夜猫子", "custom": "自定义"}
+        preset_labels = {
+            "student": "学生党",
+            "worker": "上班族",
+            "night_owl": "夜猫子",
+            "relaxed": "松弛宅家",
+            "custom": "自定义",
+        }
         vol_labels = {"fixed": "固定不变", "calm": "微幅起伏", "natural": "自然真人感", "chaotic": "随性跳脱"}
         last = (self.store.data.get("last_state") or {}) if self.engine else {}
         phase = "睡觉静默中" if last.get("sleeping") else "清醒在线"
         title = last.get("title") or "暂未初始化"
         debt = int(round(self.store.data.get("sleep_debt_minutes", 0))) if self.engine else 0
+        active_preset = self.engine.active_preset() if self.engine else self.config.preset
         return (
-            f"作息模板：{preset_labels.get(self.config.preset, self.config.preset)} · 波动感：{vol_labels.get(self.config.volatility_level, self.config.volatility_level)}\n"
+            f"作息模板：{preset_labels.get(active_preset, active_preset)} · 波动感：{vol_labels.get(self.config.volatility_level, self.config.volatility_level)}\n"
             f"当下状态：{phase}（正在「{title}」） · 昨晚累积睡眠债：{debt} 分钟\n"
             "私聊睡觉时会拦截回复不发消息，但收到私聊仍会消耗一次模型判断。"
         )
@@ -85,6 +136,10 @@ class Plugin(NarrativeMixin, EcosystemMixin, MaiBotPlugin):
         self.task = asyncio.create_task(self.loop(), name="zeyr-mai-day")
 
     async def on_unload(self):
+        for job in list(self.story_jobs.values()):
+            job.cancel()
+        if self.story_jobs:
+            await asyncio.gather(*list(self.story_jobs.values()), return_exceptions=True)
         if self.story_task:
             self.story_task.cancel()
             with contextlib.suppress(asyncio.CancelledError):
@@ -147,7 +202,7 @@ class Plugin(NarrativeMixin, EcosystemMixin, MaiBotPlugin):
             plan = self.engine.draft(day, context)
             plan["calendar_pending"] = context is None
             plan["routine"] = (routine or {}).get("entries", [])
-            if self.config.daily_polish.enabled:
+            if self.daily_polish_enabled():
                 plan["polish_attempted"] = True
                 # Persist the attempt before awaiting: restarts cannot repeat today's model call.
                 self.store.data["plans"][key] = plan
@@ -175,9 +230,7 @@ class Plugin(NarrativeMixin, EcosystemMixin, MaiBotPlugin):
                             ),
                             model=self.config.daily_polish.model_task,
                         )
-                    titles = json.loads(str(response.get("response") or response.get("text") or ""))
-                    if not isinstance(titles, dict):
-                        raise ValueError("每日意图应返回JSON对象")
+                    titles = parse_json_object(response.get("response") or response.get("text") or "")
                     for row in plan["blocks"]:
                         if not row["sleeping"] and isinstance(titles.get(row["id"]), str):
                             row["intent"] = titles[row["id"]][:100]
@@ -213,6 +266,8 @@ class Plugin(NarrativeMixin, EcosystemMixin, MaiBotPlugin):
             await asyncio.sleep(self.config.tick_seconds)
 
     def observation(self, platform, group_id):
+        if self.engine:
+            return self.engine.is_group_observed(platform, group_id)
         return bool(group_id) and any(
             target.platform == platform and target.group_id == group_id
             for target in self.config.passive_observation_groups
@@ -857,8 +912,44 @@ class Plugin(NarrativeMixin, EcosystemMixin, MaiBotPlugin):
         await self.store.commit()
         return until.isoformat()
 
+    @staticmethod
+    def _serialize_week(week: Week) -> dict:
+        def serialize_block(b):
+            return {
+                "start": b.start,
+                "end": b.end,
+                "title": b.title,
+                "flexibility": b.flexibility,
+                "sleeping": b.sleeping,
+            }
+
+        return {
+            "weekdays": [serialize_block(b) for b in week.weekdays],
+            "weekend": [serialize_block(b) for b in week.weekend],
+            "overrides": {str(ov.weekday): [serialize_block(b) for b in ov.blocks] for ov in week.overrides},
+        }
+
+    def _schedule_meta(self) -> dict:
+        defaults = {p.name: p for p in presets()}
+        merged = {**defaults, **self.config.preset_map}
+        overrides = self.engine.runtime_overrides() if self.engine else {}
+        effective_preset = self.engine.active_preset() if self.engine else self.config.preset
+        week = self.engine.active_week() if self.engine else merged[effective_preset]
+        obs_overrides = overrides.get("observation_overrides")
+        return {
+            "effective_preset": effective_preset,
+            "available_presets": {name: self._serialize_week(w) for name, w in merged.items()},
+            "week_template": self._serialize_week(week),
+            "daily_polish_enabled": self.daily_polish_enabled(),
+            "story_backfill_enabled": self.story_backfill_enabled(),
+            "has_custom_template": bool(isinstance(overrides.get("week_template"), dict)),
+            "scope_overrides": self.effective_scope_overrides(),
+            "observation_overrides": dict(obs_overrides) if isinstance(obs_overrides, dict) else {},
+        }
+
     @API("panel_snapshot", public=True, version="1")
     async def api_panel_snapshot(self, date: str = "", **kwargs):
+        meta = self._schedule_meta() if self.engine and self.store else {}
         if not self.config.enabled:
             return result(
                 {
@@ -866,6 +957,8 @@ class Plugin(NarrativeMixin, EcosystemMixin, MaiBotPlugin):
                     "ready": bool(self.engine),
                     "setup_hint": self.setup_hint,
                     "scope_summary": self.config.scope.model_dump(),
+                    "observation_groups": self.effective_observation_groups(),
+                    **meta,
                 }
             )
         if not self.engine or not self.store:
@@ -878,22 +971,6 @@ class Plugin(NarrativeMixin, EcosystemMixin, MaiBotPlugin):
             for row in self.engine.effective_blocks(now)
             if row["start"][:10] == today.isoformat() or row["end"][:10] == today.isoformat()
         ]
-        week = self.config.preset_map[self.config.preset]
-
-        def serialize_block(b):
-            return {
-                "start": b.start,
-                "end": b.end,
-                "title": b.title,
-                "flexibility": b.flexibility,
-                "sleeping": b.sleeping,
-            }
-
-        week_template = {
-            "weekdays": [serialize_block(b) for b in week.weekdays],
-            "weekend": [serialize_block(b) for b in week.weekend],
-            "overrides": {str(ov.weekday): [serialize_block(b) for b in ov.blocks] for ov in week.overrides},
-        }
         events = list(self.store.data.get("events", []))[-30:]
         catchup = [
             {
@@ -925,7 +1002,8 @@ class Plugin(NarrativeMixin, EcosystemMixin, MaiBotPlugin):
             {
                 "ready": True,
                 "enabled": bool(self.config.enabled),
-                "preset": self.config.preset,
+                "preset": meta["effective_preset"],
+                "config_preset": self.config.preset,
                 "volatility_level": self.config.volatility_level,
                 "timezone": self.config.timezone,
                 "now": now.isoformat(),
@@ -933,30 +1011,77 @@ class Plugin(NarrativeMixin, EcosystemMixin, MaiBotPlugin):
                 "state": state,
                 "effective_blocks": blocks,
                 "block_stories": self.store.data.get("block_stories", {}),
+                "story_jobs": {k: True for k, t in self.story_jobs.items() if not t.done()},
+                "story_job_errors": dict(self.story_job_errors),
                 "day_kind": self.day_kind(
                     today, (self.store.data["plans"].get(today.isoformat()) or {}).get("calendar", {})
                 ),
                 "scope_summary": self.config.scope.model_dump(),
-                "observation_groups": [row.model_dump() for row in self.config.passive_observation_groups],
-                "week_template": week_template,
+                "observation_groups": self.effective_observation_groups(),
                 "events": events,
                 "catchup": catchup,
                 "frequency": frequency,
                 "share_window": {"allowed": share_allowed, "reason": share_reason},
                 "wake_until": str(self.store.data.get("wake_until") or ""),
                 "sleep_debt_minutes": int(round(self.store.data.get("sleep_debt_minutes", 0))),
+                **meta,
             }
         )
 
     @API("panel_action", public=True, version="1")
     async def api_panel_action(self, action: str, payload: dict | None = None, **kwargs):
-        if not self.config.enabled:
-            return result(error=self.setup_hint)
         if not self.engine or not self.store:
             return result(error="作息引擎尚未就绪")
         data = dict(payload or {})
         now = self.engine.now()
         try:
+            if action == "set_group_scope":
+                platform = str(data.get("platform") or "qq").strip() or "qq"
+                group_id = str(data.get("group_id") or "").strip()
+                rule = str(data.get("rule") or "inherit").strip()
+                overrides = self.set_group_scope_override(platform, group_id, rule)
+                runtime_overrides = self.store.data.setdefault("runtime_overrides", {})
+                if "observation" in data:
+                    obs_map = runtime_overrides.setdefault("observation_overrides", {})
+                    key = f"{platform}:{group_id}"
+                    if data["observation"] is None:
+                        obs_map.pop(key, None)
+                    else:
+                        obs_map[key] = bool(data["observation"])
+                self.store.mark_dirty()
+                await self.store.commit()
+                await self.sync_frequency()
+                return result({"scope_overrides": overrides})
+            if action == "save_schedule":
+                runtime_overrides = self.store.data.setdefault("runtime_overrides", {})
+                if data.get("reset_template"):
+                    runtime_overrides.pop("week_template", None)
+                    runtime_overrides.pop("preset", None)
+                if "preset" in data and data["preset"] is not None:
+                    preset = str(data["preset"]).strip()
+                    valid_presets = {p.name for p in presets()} | set(self.config.preset_map)
+                    if preset not in valid_presets:
+                        raise ValueError("未知作息预设")
+                    runtime_overrides["preset"] = preset
+                    if "week_template" not in data and not data.get("keep_custom_template"):
+                        runtime_overrides.pop("week_template", None)
+                if "week_template" in data and data["week_template"] is not None:
+                    validated = Week.model_validate(data["week_template"])
+                    if not validated.weekdays and not validated.weekend:
+                        raise ValueError("工作日和周末不能同时为空")
+                    runtime_overrides["week_template"] = self._serialize_week(validated)
+                if "daily_polish_enabled" in data and data["daily_polish_enabled"] is not None:
+                    runtime_overrides["daily_polish_enabled"] = bool(data["daily_polish_enabled"])
+                if "story_backfill_enabled" in data and data["story_backfill_enabled"] is not None:
+                    runtime_overrides["story_backfill_enabled"] = bool(data["story_backfill_enabled"])
+                self.store.mark_dirty()
+                if data.get("replan_today") and self.config.enabled:
+                    today = self.engine.calendar_date(now)
+                    self.engine.replan_future(today, now)
+                await self.store.commit()
+                return result({"saved": True, "effective_preset": self.engine.active_preset()})
+            if not self.config.enabled:
+                return result(error=self.setup_hint)
             if action in ("save_story", "generate_story"):
                 block_id = str(data.get("block_id") or "")
                 block = next(
@@ -974,7 +1099,15 @@ class Plugin(NarrativeMixin, EcosystemMixin, MaiBotPlugin):
                 if not block:
                     raise ValueError("找不到该时段")
                 if action == "generate_story":
-                    return result({"story": await self.generate_block_story(block)})
+                    if self.store.data.get("block_stories", {}).get(block_id, {}).get("locked_by_user"):
+                        raise ValueError("该故事已由你编辑锁定，请直接编辑保存")
+                    if block.get("sleeping") or parse(block["end"]) > now:
+                        raise ValueError("仅能补写已结束的非睡眠时段")
+                    running = block_id in self.story_jobs and not self.story_jobs[block_id].done()
+                    if not running:
+                        self.story_job_errors.pop(block_id, None)
+                        self.story_jobs[block_id] = asyncio.create_task(self._run_story_job(block))
+                    return result({"started": not running, "running": True, "block_id": block_id})
                 summary = str(data.get("summary") or "").strip()
                 if not 1 <= len(summary) <= 80:
                     raise ValueError("故事须为1至80字")

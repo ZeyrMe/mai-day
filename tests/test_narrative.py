@@ -92,15 +92,37 @@ async def test_user_edit_wins_during_generation_and_after_restart(tmp_path):
         await p.generate_block_story(b)
 
 
-@pytest.mark.parametrize(
-    "response", ["[]", '{"summary":123}', '{"summary":""}', json.dumps({"summary": "字" * 81}), "not JSON"]
-)
+@pytest.mark.parametrize("response", ["[]", '{"summary":123}', '{"summary":""}', "not JSON"])
 async def test_invalid_model_output_preserves_existing_story(tmp_path, response):
     p = make(tmp_path)
     p.ctx.llm.generate.return_value = {"response": response}
     with pytest.raises((ValueError, TypeError)):
         await p.generate_block_story(block())
     assert not p.store.data["block_stories"]
+
+
+async def test_fenced_json_and_long_summary_truncate_gracefully(tmp_path):
+    p = make(tmp_path)
+    long_text = "下午认真把桌面收拾得整整齐齐，还顺手冲了一杯热咖啡。" + "顺便翻了翻书架上的旧笔记。" * 6
+    p.ctx.llm.generate.return_value = {
+        "response": "```json\n"
+        + json.dumps({"summary": long_text, "mood": "悠闲"}, ensure_ascii=False)
+        + "\n```"
+    }
+    story = await p.generate_block_story(block())
+    assert 1 <= len(story["summary"]) <= 80
+    assert story["mood"] == "悠闲"
+
+
+async def test_panel_self_note_is_included_while_chat_note_stays_private(tmp_path):
+    p = make(tmp_path)
+    at = datetime.fromisoformat("2026-12-01T16:30:00+08:00")
+    p.engine.event("self_note", "买了一杯热拿铁", at, source="panel")
+    p.engine.event("self_note", "群里聊的私密梗", at, source="day", stream_id="other-chat")
+    await p.generate_block_story(block())
+    prompt = p.ctx.llm.generate.call_args.args[0]
+    assert "买了一杯热拿铁" in prompt
+    assert "群里聊的私密梗" not in prompt and "other-chat" not in prompt
 
 
 async def test_background_only_uses_public_profile_and_no_private_chat_text(tmp_path):

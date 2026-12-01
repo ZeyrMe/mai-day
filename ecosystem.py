@@ -206,7 +206,7 @@ class ScopeGate:
         self.cache[ref] = (time.monotonic() + config.reference_cache_seconds, data)
         return data
 
-    async def allows(self, config, chat, ctx=None, local=None):
+    async def allows(self, config, chat, ctx=None, local=None, overrides=None):
         targets, excluded = set(), set()
         refs = {}
         for name, default in (
@@ -267,6 +267,14 @@ class ScopeGate:
         ):
             return False
         candidates = {(chat.platform, "user", chat.user_id)} if chat.user_id else set()
+        if candidates & excluded:
+            return False
+        if chat.kind == "group" and chat.group_id and overrides:
+            override = overrides.get(f"{chat.platform}:group:{chat.group_id}")
+            if override == "exclude":
+                return False
+            if override == "include":
+                return True
         if chat.kind == "group":
             candidates.add((chat.platform, "group", chat.group_id))
         elif chat.kind == "private":
@@ -314,6 +322,38 @@ class EcosystemMixin:
             self._scope_gate = ScopeGate()
         return self._scope_gate
 
+    def effective_scope_overrides(self) -> dict[str, str]:
+        store = getattr(self, "store", None)
+        if not store or not isinstance(getattr(store, "data", None), dict):
+            return {}
+        raw = store.data.get("scope_overrides")
+        return (
+            {str(k): str(v) for k, v in raw.items() if v in ("include", "exclude")}
+            if isinstance(raw, dict)
+            else {}
+        )
+
+    def set_group_scope_override(self, platform: str, group_id: str, rule: str) -> dict[str, str]:
+        platform_clean = str(platform or "").strip()
+        group_clean = str(group_id or "").strip()
+        rule_clean = str(rule or "").strip()
+        if not platform_clean or not group_clean:
+            raise ValueError("需要指定平台与群号")
+        if rule_clean not in ("inherit", "include", "exclude"):
+            raise ValueError("范围规则应为 inherit / include / exclude")
+        store = getattr(self, "store", None)
+        if not store:
+            raise ValueError("运行态存储尚未就绪")
+        overrides = store.data.setdefault("scope_overrides", {})
+        key = f"{platform_clean}:group:{group_clean}"
+        if rule_clean == "inherit":
+            overrides.pop(key, None)
+        else:
+            overrides[key] = rule_clean
+        if hasattr(store, "mark_dirty"):
+            store.mark_dirty()
+        return self.effective_scope_overrides()
+
     async def in_scope(self, message=None, **kwargs):
         stream = str(kwargs.get("session_id") or kwargs.get("stream_id") or "")
         chat = ChatIdentity.from_message(message if message is not None else kwargs, stream)
@@ -321,7 +361,11 @@ class EcosystemMixin:
             chat = self.scope_gate.routes.get(chat.stream_id, chat)
         self.scope_gate.remember(chat, self.config.scope.max_tracked_streams)
         return await self.scope_gate.allows(
-            self.config.scope, chat, getattr(self, "_ctx", None), getattr(self, "resolve_scope_ref", None)
+            self.config.scope,
+            chat,
+            getattr(self, "_ctx", None),
+            getattr(self, "resolve_scope_ref", None),
+            overrides=self.effective_scope_overrides(),
         )
 
     async def target_in_scope(self, platform, group_id="", user_id="", stream_id=""):
@@ -330,6 +374,7 @@ class EcosystemMixin:
             ChatIdentity(platform, user_id, group_id, stream_id),
             getattr(self, "_ctx", None),
             getattr(self, "resolve_scope_ref", None),
+            overrides=self.effective_scope_overrides(),
         )
 
     def console_text(self):

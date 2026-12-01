@@ -196,10 +196,18 @@ def presets():
         ("19:00", "02:00", "自由安排", "open", False),
         ("02:00", "11:00", "睡觉", "soft", True),
     )
+    relaxed = blocks(
+        ("10:00", "12:00", "起床与早午饭", "soft", False),
+        ("12:00", "18:00", "自由安排", "open", False),
+        ("18:00", "19:30", "晚饭与散步", "soft", False),
+        ("19:30", "00:30", "自由安排", "open", False),
+        ("00:30", "10:00", "睡觉", "soft", True),
+    )
     return [
         PresetDef(name="student", weekdays=student, weekend=free),
         PresetDef(name="worker", weekdays=worker, weekend=free),
         PresetDef(name="night_owl", weekdays=night, weekend=night),
+        PresetDef(name="relaxed", weekdays=relaxed, weekend=relaxed),
         PresetDef(name="custom", weekdays=free, weekend=free),
     ]
 
@@ -527,20 +535,20 @@ class DailyPolishConfig(PluginConfigBase):
     model_task: str = Field(
         default="",
         description="生成每日意图使用的模型任务名，留空用宿主默认模型。",
-        json_schema_extra={"label": "润色模型任务", "order": 2, "placeholder": "如 utils；留空沿用宿主默认"},
+        json_schema_extra={"label": "意图模型任务", "order": 2, "placeholder": "如 utils；留空沿用宿主默认"},
     )
     timeout_seconds: float = Field(
         default=30,
         ge=1,
         le=120,
-        description="润色超时",
-        json_schema_extra={"label": "润色超时秒数", "hidden": True},
+        description="意图生成超时",
+        json_schema_extra={"label": "意图超时秒数", "hidden": True},
     )
     instruction: str = Field(
         default="根据背景人设、今日性质、历法和昨日收尾，为每个非睡眠块写一句简短的今日意图。意图是打算，不是已经发生的事实；不编造具体人物、地点或约定，不改标题、时间和刚度。只返回 JSON 对象，键为块 id，值为意图字符串。材料：{material}",
         description="每日一次生成意图的提示语。",
         json_schema_extra={
-            "label": "润色提示模板",
+            "label": "意图提示模板",
             "order": 3,
             "hint": "保留 {material} 占位；返回 id 到意图的 JSON 对象，原活动标题保持不变。",
         },
@@ -553,26 +561,48 @@ class StoryBackfillConfig(PluginConfigBase):
     __ui_label__ = "阶段故事"
     enabled: bool = Field(
         default=False,
-        description="自动补写已结束的主要非睡眠时段",
-        json_schema_extra={"label": "自动回填故事"},
+        description="自动补写已结束的主要非睡眠时段。",
+        json_schema_extra={
+            "label": "自动回填故事",
+            "order": 1,
+            "hint": "默认关闭；开启后会在主要时段结束时自动补写一条短故事，也能随时在生活台手动触发。",
+        },
     )
     model_task: str = Field(
-        default="", description="留空使用宿主默认模型", json_schema_extra={"label": "故事模型任务"}
+        default="",
+        description="回填故事使用的模型任务名，留空用宿主默认模型。",
+        json_schema_extra={"label": "故事模型任务", "order": 2, "placeholder": "如 utils；留空沿用宿主默认"},
     )
     min_block_minutes: int = Field(
         default=45,
         ge=1,
         le=1440,
-        description="自动回填所需的最短主时段分钟数",
-        json_schema_extra={"label": "最短时段分钟"},
+        description="自动回填所需的最短主时段分钟数。",
+        json_schema_extra={
+            "label": "最短时段分钟",
+            "order": 3,
+            "hint": "短于该时长的零碎时段不会自动调用模型补写，节省开销。",
+        },
     )
     timeout_seconds: float = Field(
-        default=30, ge=1, le=120, description="单次生成超时", json_schema_extra={"label": "生成超时秒数"}
+        default=30,
+        ge=1,
+        le=120,
+        description="单次故事生成超时秒数。",
+        json_schema_extra={
+            "label": "生成超时秒数",
+            "order": 4,
+            "hint": "防止模型长时间无响应卡住后台任务，默认 30 秒。",
+        },
     )
     instruction: str = Field(
-        default='根据材料补写已结束时段的平实经过。遵守人设与原意图；联动事件是事实，意图不等于已完成；无证据时只写笼统日常，不编造具体人物、地点、成果或聊天内容。不泄露其他会话资料。仅返回严格 JSON：{{"summary":"不超过80字的经过","mood":"可选心情"}}。材料：{material}',
-        description="阶段回填提示模板",
-        json_schema_extra={"label": "故事提示模板"},
+        default='根据材料补写已结束时段的平实经过。贴合人设与原意图，写出自然日常感；联动事件是事实，意图不等于已完成；无具体事件时可写顺其自然的日常状态，不捏造未发生的约定或他人对话，不泄露其他会话内容。仅返回严格 JSON：{{"summary":"不超过80字的经过","mood":"可选心情"}}。材料：{material}',
+        description="阶段回填故事时给模型的提示模板。",
+        json_schema_extra={
+            "label": "故事提示模板",
+            "order": 5,
+            "hint": "保留 {material} 占位；要求返回 JSON（summary 不超过 80 字，可选 mood）。",
+        },
     )
 
 
@@ -601,7 +631,7 @@ class Config(PluginConfigBase):
             "hint": "新安装默认关闭。选好作息模板并确认夜间安静设置后再开启。",
         },
     )
-    preset: Literal["student", "worker", "night_owl", "custom"] = Field(
+    preset: Literal["student", "worker", "night_owl", "relaxed", "custom"] = Field(
         default="worker",
         description="选择周模板作为作息底稿。",
         json_schema_extra={
@@ -611,9 +641,10 @@ class Config(PluginConfigBase):
                 "student": "student（学生党：早八/课程为刚性时间块，周末自由）",
                 "worker": "worker（上班族：9-12/13-18 工作日刚性，晚上和周末自由）",
                 "night_owl": "night_owl（夜猫子：11:00 起床，凌晨 02:00 睡）",
-                "custom": "custom（自定义模板，可在高级区的“作息模板明细”里细改）",
+                "relaxed": "relaxed（松弛宅家：10:00 起床、大段自由与夜间放松）",
+                "custom": "custom（自定义模板，可在生活台或“作息模板明细”里细改）",
             },
-            "hint": "已内置 student / worker / night_owl / custom 四套完整双层周模板；节假日会自动切到周末作息。",
+            "hint": "已内置 student / worker / night_owl / relaxed / custom 五套双层周模板；节假日会自动切到周末作息。",
         },
     )
     volatility_level: Literal["fixed", "calm", "natural", "chaotic"] = Field(
@@ -985,6 +1016,30 @@ class Config(PluginConfigBase):
                     "instruction": DailyPolishConfig.model_fields["instruction"].default,
                 },
             }
+        old_story = '根据材料补写已结束时段的平实经过。遵守人设与原意图；联动事件是事实，意图不等于已完成；无证据时只写笼统日常，不编造具体人物、地点、成果或聊天内容。不泄露其他会话资料。仅返回严格 JSON：{{"summary":"不超过80字的经过","mood":"可选心情"}}。材料：{material}'
+        if (
+            isinstance(values, dict)
+            and isinstance(story := values.get("story_backfill"), dict)
+            and story.get("instruction") == old_story
+        ):
+            values = {
+                **values,
+                "story_backfill": {
+                    **story,
+                    "instruction": StoryBackfillConfig.model_fields["instruction"].default,
+                },
+            }
+        if (
+            isinstance(values, dict)
+            and isinstance(raw_presets := values.get("presets"), list)
+            and raw_presets
+            and all(isinstance(item, dict) for item in raw_presets)
+        ):
+            names = {item.get("name") for item in raw_presets}
+            if "relaxed" not in names:
+                relaxed_default = next((row for row in presets() if row.name == "relaxed"), None)
+                if relaxed_default is not None:
+                    values = {**values, "presets": [*raw_presets, relaxed_default.model_dump()]}
         if isinstance(values, dict) and isinstance(section := values.get("plugin"), dict):
             version = str(section.get("config_version", "")).strip().split(".")
             if len(version) == 3 and all(part.isascii() and part.isdecimal() for part in version):
