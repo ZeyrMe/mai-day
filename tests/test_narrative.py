@@ -148,6 +148,12 @@ async def test_daily_intents_preserve_titles_times_and_generate_once(tmp_path):
     p.ctx.llm.generate.assert_awaited_once()
 
 
+async def test_background_accepts_sdk_unwrapped_config_value(tmp_path):
+    p = make(tmp_path)
+    p.ctx.config.get.return_value = "SDK解包后的人设"
+    assert (await p.narrative_background())["host_personality"] == "SDK解包后的人设"
+
+
 def test_transition_retains_finished_block_for_backfill(tmp_path):
     p = make(tmp_path)
     before = p.engine.now() - timedelta(hours=3)

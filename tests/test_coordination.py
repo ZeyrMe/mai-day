@@ -3,6 +3,7 @@ from datetime import datetime
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
+import pytest
 from conftest import module
 
 Coordination = importlib.import_module(module.__package__ + ".coordination").Coordination
@@ -43,7 +44,8 @@ def test_block_local_jitter_zero_and_locked_negotiation_cannot_be_overridden(tmp
     )
 
 
-async def test_catchup_threshold_once_per_sleep_and_never_replyable(tmp_path):
+@pytest.mark.parametrize("unwrapped", [False, True])
+async def test_catchup_threshold_once_per_sleep_and_never_replyable(tmp_path, unwrapped):
     p = make(tmp_path)
     messages = [
         {"processed_plain_text": f"有效讨论 {i}", "message_info": {"user_info": {"user_id": str(i)}}}
@@ -51,7 +53,9 @@ async def test_catchup_threshold_once_per_sleep_and_never_replyable(tmp_path):
     ]
     ctx = SimpleNamespace(
         message=SimpleNamespace(
-            get_by_time_in_chat=AsyncMock(return_value={"success": True, "messages": messages})
+            get_by_time_in_chat=AsyncMock(
+                return_value=messages if unwrapped else {"success": True, "messages": messages}
+            )
         ),
         api=SimpleNamespace(get=AsyncMock(return_value=None)),
         llm=SimpleNamespace(generate=AsyncMock(return_value={"success": True, "response": "爬楼摘要"})),

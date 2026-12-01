@@ -31,7 +31,13 @@ class NarrativeMixin:
         try:
             async with asyncio.timeout(2):
                 response = await self.ctx.config.get("personality.personality", "")
-                host = str(response.get("value") or "") if isinstance(response, dict) else ""
+                host = (
+                    str(response.get("value") or "")
+                    if isinstance(response, dict)
+                    else response
+                    if isinstance(response, str)
+                    else ""
+                )
         except Exception:
             pass
         profile = await optional_api(self.ctx, "zeyr.mai-profile.get_snapshot")

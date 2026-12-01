@@ -74,7 +74,9 @@ class Plugin(NarrativeMixin, EcosystemMixin, MaiBotPlugin):
         self.engine = Engine(self.config, self.store)
         with contextlib.suppress(Exception):
             response = await self.ctx.config.get("bot.qq_account", "")
-            self.own_user_id = str(response.get("value") or "") if isinstance(response, dict) else ""
+            self.own_user_id = (
+                str(response.get("value") or "") if isinstance(response, dict) else str(response or "")
+            )
 
         key = self.engine.calendar_date(self.engine.now()).isoformat()
         if self.config.enabled and key in self.store.data["plans"]:

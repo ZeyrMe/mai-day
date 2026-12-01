@@ -173,9 +173,13 @@ class Coordination:
                         filter_mai=True,
                         include_binary_data=False,
                     )
-                    if not isinstance(response, dict) or not response.get("success"):
+                    if isinstance(response, list):
+                        rows = response
+                    elif isinstance(response, dict) and response.get("success"):
+                        rows = response.get("messages") or []
+                    else:
                         raise ValueError("历史读取失败")
-                    rows = response.get("messages") or []
+                    fetched_count = len(rows)
                     filtered = await optional_api(p.ctx, "zeyr.mai-circle.filter_humans", messages=rows)
                     if filtered:
                         rows = filtered["messages"]
@@ -193,7 +197,7 @@ class Coordination:
                     count = len(valid)
                     self.status[stream] = {
                         "messages_read": count,
-                        "truncated": len(response.get("messages") or []) >= p.config.catchup.max_messages,
+                        "truncated": fetched_count >= p.config.catchup.max_messages,
                     }
                     if count >= p.config.catchup.min_messages:
                         material = json.dumps(
