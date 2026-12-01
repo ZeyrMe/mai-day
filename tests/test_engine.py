@@ -16,7 +16,7 @@ def at(text):
 
 @pytest.fixture
 def engine(tmp_path):
-    config = Config(volatility_level="fixed")
+    config = Config(enabled=True, volatility_level="fixed")
     store = module.StateFile(tmp_path / "life.json", initial_state())
     engine = Engine(config, store)
     engine.now = lambda: at("2026-11-26T20:00")

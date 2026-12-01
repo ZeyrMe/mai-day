@@ -20,6 +20,7 @@ from .runtime import StateFile, identity, inject, optional_api, render, result, 
 
 class Plugin(EcosystemMixin, MaiBotPlugin):
     config_model = Config
+    setup_hint = "请先选择符合人设的作息模板（学生党、上班族、夜猫子或自定义），再开启「启用生活状态」。"
     config_widgets = EcosystemMixin.config_widgets + [
         ConfigWidget(id="wake_now", kind="action", label="临时唤醒"),
         ConfigWidget(id="catchup_status", kind="status", label="消息回顾与频率状态"),
@@ -52,6 +53,8 @@ class Plugin(EcosystemMixin, MaiBotPlugin):
         self.own_user_id = ""
 
     def console_text(self):
+        if not self.config.enabled:
+            return self.setup_hint
         preset_labels = {"student": "学生党", "worker": "上班族", "night_owl": "夜猫子", "custom": "自定义"}
         vol_labels = {"fixed": "固定不变", "calm": "微幅起伏", "natural": "自然真人感", "chaotic": "随性跳脱"}
         last = (self.store.data.get("last_state") or {}) if self.engine else {}
@@ -72,7 +75,7 @@ class Plugin(EcosystemMixin, MaiBotPlugin):
             self.own_user_id = str(response.get("value") or "") if isinstance(response, dict) else ""
 
         key = self.engine.calendar_date(self.engine.now()).isoformat()
-        if key in self.store.data["plans"]:
+        if self.config.enabled and key in self.store.data["plans"]:
             state, previous = self.engine.transition()
             await self.coordination.catchup(state["sleeping"], previous)
         self.task = asyncio.create_task(self.loop(), name="zeyr-mai-day")
@@ -432,6 +435,8 @@ class Plugin(EcosystemMixin, MaiBotPlugin):
         visibility="visible",
     )
     async def query_schedule(self, scope="all", start="", end="", event_text="", **kwargs):
+        if not self.config.enabled:
+            return result(error="作息插件已停用")
         if not await self.in_scope(**kwargs):
             return result(error="当前会话不在插件生效范围")
         if scope not in ("all", "plan", "current", "events"):
@@ -530,6 +535,14 @@ class Plugin(EcosystemMixin, MaiBotPlugin):
 
     async def get_config_widget_state(self):
         states = await super().get_config_widget_state()
+        if not self.config.enabled:
+            return {
+                **states,
+                "wake_now": ConfigWidgetState(disabled=True),
+                "render_timeline": ConfigWidgetState(disabled=True),
+                "regenerate_plan": ConfigWidgetState(disabled=True),
+                "catchup_status": ConfigWidgetState(text="生活状态尚未启用。"),
+            }
         catchup_rows = [
             f"会话 {stream[:12]}：读过 {info.get('messages_read', 0)} 条消息{'（已按上限截断更早内容）' if info.get('truncated') else ''}"
             for stream, info in self.coordination.status.items()
@@ -575,6 +588,8 @@ class Plugin(EcosystemMixin, MaiBotPlugin):
             self.ctx.logger.warning("时间线渲染失败，继续提供文字状态")
 
     async def on_config_widget_action(self, action_id):
+        if not self.config.enabled and action_id in ("wake_now", "render_timeline", "regenerate_plan"):
+            raise ValueError(self.setup_hint)
         if action_id == "render_timeline" and self.engine:
             if not self.widget_task or self.widget_task.done():
                 self.widget_task = asyncio.create_task(self.render_timeline())
@@ -679,6 +694,8 @@ class Plugin(EcosystemMixin, MaiBotPlugin):
         pattern=r"^/日程\s*\+\s*(?P<start>\d{2}:\d{2})(?:-(?P<end>\d{2}:\d{2}))?\s+(?P<title>.+?)(?:\s+\[(?P<flex>locked|soft|open)\])?$",
     )
     async def schedule_add(self, message=None, matched_groups=None, stream_id="", **kwargs):
+        if not self.config.enabled:
+            return False, "作息插件已停用", 1
         if not await self.in_scope(message, stream_id=stream_id):
             return False, "当前会话不在插件生效范围", 1
         platform, uid, _, _ = identity(message or {})
@@ -715,6 +732,8 @@ class Plugin(EcosystemMixin, MaiBotPlugin):
 
     @Command("wake", pattern=r"^/唤醒$")
     async def wake(self, message=None, stream_id="", **kwargs):
+        if not self.config.enabled:
+            return False, "作息插件已停用", 1
         if not await self.in_scope(message, stream_id=stream_id):
             return False, "当前会话不在插件生效范围", 1
         platform, uid, _, _ = identity(message or {})
@@ -736,6 +755,8 @@ class Plugin(EcosystemMixin, MaiBotPlugin):
 
     @API("panel_snapshot", public=True, version="1")
     async def api_panel_snapshot(self, date: str = "", **kwargs):
+        if not self.config.enabled:
+            return result({"enabled": False, "ready": bool(self.engine), "setup_hint": self.setup_hint})
         if not self.engine or not self.store:
             return result({"enabled": bool(self.config.enabled), "ready": False})
         now = self.engine.now()
@@ -812,6 +833,8 @@ class Plugin(EcosystemMixin, MaiBotPlugin):
 
     @API("panel_action", public=True, version="1")
     async def api_panel_action(self, action: str, payload: dict | None = None, **kwargs):
+        if not self.config.enabled:
+            return result(error=self.setup_hint)
         if not self.engine or not self.store:
             return result(error="作息引擎尚未就绪")
         data = dict(payload or {})

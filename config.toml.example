@@ -1,6 +1,6 @@
 # Generated from config_models.py; instance config.toml stays local.
 show_advanced = false
-enabled = true
+enabled = false
 preset = "worker"
 volatility_level = "natural"
 sleep_silence = true
@@ -55,7 +55,7 @@ api_timeout_seconds = 0.4
 max_tracked_streams = 256
 
 [plugin]
-config_version = "0.1.0"
+config_version = "0.2.0"
 
 [nap]
 enabled = false

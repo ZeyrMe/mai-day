@@ -79,6 +79,24 @@ async def test_disabled_plugin_does_not_accept_admin_commands(plugin):
     assert state["phase"] == "disabled"
 
 
+async def test_default_install_leaves_host_replies_and_schedule_untouched(plugin):
+    plugin.set_plugin_config({})
+    plugin.engine.config = plugin.config
+    assert plugin.config.enabled is False
+    assert plugin.engine.state()["phase"] == "disabled"
+    assert await plugin.before_send(message={"processed_plain_text": "正常回复"}) == {"action": "continue"}
+    assert not (await plugin.query_schedule())["success"]
+    assert not (await plugin.api_panel_action("replan_future"))["success"]
+    assert not plugin.store.data["plans"]
+    assert "作息模板" in (await plugin.api_panel_snapshot())["data"]["setup_hint"]
+    states = await plugin.get_config_widget_state()
+    assert states["wake_now"].disabled
+    assert "作息模板" in states["ecosystem_status"].text
+    for enabled in (True, False):
+        plugin.set_plugin_config({"plugin": {"config_version": "0.1.0"}, "enabled": enabled})
+        assert plugin.config.enabled is enabled
+
+
 async def test_generated_greeting_is_settled_only_after_actual_send(plugin):
     plugin.ctx.maisaka = SimpleNamespace(
         reply=SimpleNamespace(generate=AsyncMock(return_value={"success": True, "text": "自然问候"}))

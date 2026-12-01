@@ -9,6 +9,15 @@ from .ecosystem import ScopeConfig
 
 Flexibility = Literal["locked", "soft", "open"]
 
+_LEGACY_DEFAULTS = {
+    "micro_events": (["取快递", "下楼散步", "买杯饮料"],),
+    "sleepy_hint": ("，准备睡了",),
+    "waking_hint": ("，刚醒",),
+    "sleep_hint": ("，休息中",),
+    "low_energy_hint": ("，有点困",),
+    "greeting_instruction": ("根据材料，用当前会话的人设自然说一句{kind}，不要列清单。",),
+}
+
 
 class Block(PluginConfigBase):
     start: str = Field(
@@ -539,7 +548,7 @@ class DailyPolishConfig(PluginConfigBase):
 
 
 class PluginInfo(PluginConfigBase):
-    config_version: str = Field(default="0.1.0", description="配置版本，由 Runner 管理")
+    config_version: str = Field(default="0.2.0", description="配置版本，由 Runner 管理")
 
 
 class Config(PluginConfigBase):
@@ -555,12 +564,12 @@ class Config(PluginConfigBase):
     )
     plugin: PluginInfo = Field(default_factory=PluginInfo)
     enabled: bool = Field(
-        default=True,
-        description="总开关：关闭后完全不管理日程与睡眠状态。",
+        default=False,
+        description="总开关：先选适合人设的作息模板，再启用日程与睡眠状态。",
         json_schema_extra={
             "label": "启用生活状态",
             "order": 1,
-            "hint": "停用或卸载时会自动把此前改过的群聊频率倍率恢复原值。",
+            "hint": "新安装默认关闭。选好作息模板并确认夜间安静设置后再开启。",
         },
     )
     preset: Literal["student", "worker", "night_owl", "custom"] = Field(
@@ -599,7 +608,7 @@ class Config(PluginConfigBase):
         json_schema_extra={
             "label": "夜间安静",
             "order": 4,
-            "hint": "推荐开启：群里照常收消息并学习记忆，但不触发对话思考，醒来后自动恢复原有频率。",
+            "hint": "仅在启用生活状态后生效。睡着时群聊降低发言频率并拦截回复，私聊拦截外发；消息照常接收。",
         },
     )
     good_morning_mode: Literal["off", "passive_hint", "proactive"] = Field(
@@ -933,6 +942,17 @@ class Config(PluginConfigBase):
     @model_validator(mode="before")
     @classmethod
     def normalize_legacy(cls, values):
+        if isinstance(values, dict) and isinstance(section := values.get("plugin"), dict):
+            version = str(section.get("config_version", "")).strip().split(".")
+            if len(version) == 3 and all(part.isascii() and part.isdecimal() for part in version):
+                if tuple(map(int, version)) < (0, 2, 0):
+                    values = {
+                        key: value
+                        for key, value in values.items()
+                        if value not in _LEGACY_DEFAULTS.get(key, ())
+                    }
+                    values["plugin"] = {**section, "config_version": "0.2.0"}
+                    values.setdefault("enabled", True)
         if isinstance(values, dict) and "volatility" in values and "volatility_profiles" not in values:
             values = {
                 **values,
