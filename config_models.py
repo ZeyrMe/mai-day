@@ -512,21 +512,21 @@ class WeightConfig(PluginConfigBase):
 
 
 class DailyPolishConfig(PluginConfigBase):
-    """每天新一天开始时（仅每天 1 次）请轻量模型把预设里的「自由安排」「学习」等生硬词润色成更像日常记事本的短标题，不会改动任何时间、刚度和约定。"""
+    """每天最多调用一次模型生成非睡眠块的今日意图，标题、时间与刚度保持原样。"""
 
-    __ui_label__ = "每日润色"
+    __ui_label__ = "每日意图"
     enabled: bool = Field(
         default=False,
-        description="每天刚换日时请轻量模型把枯燥的活动名称润色得更像真实日常。",
+        description="每天刚换日时根据人设与历法，为活动生成一句今日意图。",
         json_schema_extra={
-            "label": "启用每日润色",
+            "label": "生成每日意图",
             "order": 1,
             "hint": "默认关闭；开启后每天最多多调用 1 次轻量模型。",
         },
     )
     model_task: str = Field(
         default="",
-        description="润色日程标题使用的模型任务名，留空用宿主默认模型。",
+        description="生成每日意图使用的模型任务名，留空用宿主默认模型。",
         json_schema_extra={"label": "润色模型任务", "order": 2, "placeholder": "如 utils；留空沿用宿主默认"},
     )
     timeout_seconds: float = Field(
@@ -537,13 +537,42 @@ class DailyPolishConfig(PluginConfigBase):
         json_schema_extra={"label": "润色超时秒数", "hidden": True},
     )
     instruction: str = Field(
-        default="把材料中日程的 title 润色成更自然生动的日常短语，绝对不要改时间、刚度和约定内容。只返回 JSON 对象，键为 id，值为新短标题。资料：{material}",
-        description="每日一次润色日程标题的提示语。",
+        default="根据背景人设、今日性质、历法和昨日收尾，为每个非睡眠块写一句简短的今日意图。意图是打算，不是已经发生的事实；不编造具体人物、地点或约定，不改标题、时间和刚度。只返回 JSON 对象，键为块 id，值为意图字符串。材料：{material}",
+        description="每日一次生成意图的提示语。",
         json_schema_extra={
             "label": "润色提示模板",
             "order": 3,
-            "hint": "必须保留 {material} 占位并要求只返回 id -> title JSON 对象。",
+            "hint": "保留 {material} 占位；返回 id 到意图的 JSON 对象，原活动标题保持不变。",
         },
+    )
+
+
+class StoryBackfillConfig(PluginConfigBase):
+    """结束主时段后，依据当时意图与已发生事件补写简短生活经过。"""
+
+    __ui_label__ = "阶段故事"
+    enabled: bool = Field(
+        default=False,
+        description="自动补写已结束的主要非睡眠时段",
+        json_schema_extra={"label": "自动回填故事"},
+    )
+    model_task: str = Field(
+        default="", description="留空使用宿主默认模型", json_schema_extra={"label": "故事模型任务"}
+    )
+    min_block_minutes: int = Field(
+        default=45,
+        ge=1,
+        le=1440,
+        description="自动回填所需的最短主时段分钟数",
+        json_schema_extra={"label": "最短时段分钟"},
+    )
+    timeout_seconds: float = Field(
+        default=30, ge=1, le=120, description="单次生成超时", json_schema_extra={"label": "生成超时秒数"}
+    )
+    instruction: str = Field(
+        default='根据材料补写已结束时段的平实经过。遵守人设与原意图；联动事件是事实，意图不等于已完成；无证据时只写笼统日常，不编造具体人物、地点、成果或聊天内容。不泄露其他会话资料。仅返回严格 JSON：{{"summary":"不超过80字的经过","mood":"可选心情"}}。材料：{material}',
+        description="阶段回填提示模板",
+        json_schema_extra={"label": "故事提示模板"},
     )
 
 
@@ -641,6 +670,7 @@ class Config(PluginConfigBase):
     catchup: CatchupConfig = Field(default_factory=CatchupConfig)
     weights: WeightConfig = Field(default_factory=WeightConfig)
     daily_polish: DailyPolishConfig = Field(default_factory=DailyPolishConfig)
+    story_backfill: StoryBackfillConfig = Field(default_factory=StoryBackfillConfig)
     private_delay_sleep: bool = Field(
         default=True,
         description="私聊一对一聊得正热时，比大群更舍不得立刻下线睡觉。",
@@ -942,6 +972,19 @@ class Config(PluginConfigBase):
     @model_validator(mode="before")
     @classmethod
     def normalize_legacy(cls, values):
+        old_polish = "把材料中日程的 title 润色成更自然生动的日常短语，绝对不要改时间、刚度和约定内容。只返回 JSON 对象，键为 id，值为新短标题。资料：{material}"
+        if (
+            isinstance(values, dict)
+            and isinstance(polish := values.get("daily_polish"), dict)
+            and polish.get("instruction") == old_polish
+        ):
+            values = {
+                **values,
+                "daily_polish": {
+                    **polish,
+                    "instruction": DailyPolishConfig.model_fields["instruction"].default,
+                },
+            }
         if isinstance(values, dict) and isinstance(section := values.get("plugin"), dict):
             version = str(section.get("config_version", "")).strip().split(".")
             if len(version) == 3 and all(part.isascii() and part.isdecimal() for part in version):

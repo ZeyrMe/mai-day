@@ -1,0 +1,151 @@
+"""Optional narrative generation; factual schedules and user edits remain authoritative."""
+
+import asyncio
+import json
+from datetime import timedelta
+
+from .engine import parse
+from .runtime import optional_api, render
+
+
+class NarrativeMixin:
+    @staticmethod
+    def narrative_calendar(context):
+        return {
+            key: context[key]
+            for key in (
+                "date",
+                "day_kind",
+                "is_workday",
+                "valid",
+                "lunar",
+                "solar_term",
+                "events_today",
+                "upcoming_events",
+            )
+            if key in (context or {})
+        }
+
+    async def narrative_background(self):
+        host = ""
+        try:
+            async with asyncio.timeout(2):
+                response = await self.ctx.config.get("personality.personality", "")
+                host = str(response.get("value") or "") if isinstance(response, dict) else ""
+        except Exception:
+            pass
+        profile = await optional_api(self.ctx, "zeyr.mai-profile.get_snapshot")
+        entries = [row for row in (profile or {}).get("entries", []) if row.get("status") == "public"]
+        return {"host_personality": host[:4000], "public_profile": entries}
+
+    def recent_stories(self, now=None):
+        now = now or self.engine.now()
+        rows = [
+            row
+            for row in self.store.data.get("block_stories", {}).values()
+            if row.get("end") and parse(row["end"]) <= now and now - parse(row["end"]) <= timedelta(days=1)
+        ]
+        return sorted(rows, key=lambda row: row["end"])[-2:]
+
+    def narrative_hint(self, state):
+        stories = self.recent_stories()
+        return "。".join(filter(None, [state["anchor"], *(row["summary"] for row in stories)]))
+
+    async def generate_block_story(self, block):
+        key = block["id"]
+        if self.store.data.get("block_stories", {}).get(key, {}).get("locked_by_user"):
+            raise ValueError("该故事已由你编辑锁定，请直接编辑保存")
+        if block.get("sleeping") or parse(block["end"]) > self.engine.now():
+            raise ValueError("仅能补写已结束的非睡眠时段")
+        cfg = self.config.story_backfill
+        context, todos = await asyncio.gather(
+            optional_api(self.ctx, "zeyr.mai-calendar.get_day_context", date=block["start"][:10]),
+            optional_api(
+                self.ctx, "zeyr.mai-calendar.get_schedulable_todos", date=block["start"][:10], days=2
+            ),
+        )
+        events = [
+            self.sanitize_projection(row)
+            for row in self.store.data["events"]
+            if block["start"] <= row["at"] <= block["end"]
+            and row.get("kind") in ("shared", "self_note", "calendar_updated")
+        ]
+        # Cross-chat event text is private to that conversation; only expose its kind.
+        events = [{"kind": row["kind"], "at": row["at"]} for row in events]
+        routes = self.store.data.get("routes", {}).values()
+        material = {
+            "background": await self.narrative_background(),
+            "block": self.sanitize_projection(block),
+            "previous_stories": [row["summary"] for row in self.recent_stories(parse(block["start"]))],
+            "events": events[-30:],
+            "active_chats": sum(
+                block["start"] <= str(row.get("human_at", "")) <= block["end"] for row in routes
+            ),
+            "calendar": self.narrative_calendar(context),
+            "appointments": [
+                {"start": row["start"], "end": row["end"], "ownership": row.get("ownership", "")}
+                for row in (todos or {}).get("items", [])
+                if row.get("start")
+                and row.get("end")
+                and block["start"] < row["end"]
+                and row["start"] < block["end"]
+            ],
+        }
+        async with asyncio.timeout(cfg.timeout_seconds):
+            response = await self.ctx.llm.generate(
+                render(cfg.instruction, material=json.dumps(material, ensure_ascii=False)),
+                model=cfg.model_task,
+            )
+        data = json.loads(str(response.get("response") or response.get("text") or ""))
+        if (
+            not isinstance(data, dict)
+            or not isinstance(data.get("summary"), str)
+            or not 1 <= len(data["summary"].strip()) <= 80
+        ):
+            raise ValueError("故事输出须为 JSON，summary 为1至80字")
+        story = {
+            "block_id": key,
+            "start": block["start"],
+            "end": block["end"],
+            "summary": data["summary"].strip(),
+            "mood": str(data.get("mood") or "")[:30],
+            "locked_by_user": False,
+        }
+        # A user may save while the model is running. Never replace that edit.
+        current = self.store.data.setdefault("block_stories", {}).get(key)
+        if current and current.get("locked_by_user"):
+            return current
+        self.store.data["block_stories"][key] = story
+        self.store.mark_dirty()
+        await self.store.commit()
+        return story
+
+    async def backfill_stories(self):
+        cfg = self.config.story_backfill
+        if not cfg.enabled:
+            return
+        for event in list(self.store.data["events"]):
+            if not self.config.enabled or not self.config.story_backfill.enabled:
+                return
+            block = event.get("block", {})
+            key = block.get("id")
+            if (
+                event["kind"] != "block_end"
+                or not key
+                or block.get("sleeping")
+                or block.get("manual")
+                or str(key).endswith(":micro")
+            ):
+                continue
+            if (parse(block["end"]) - parse(block["start"])).total_seconds() < cfg.min_block_minutes * 60:
+                continue
+            if key in self.store.data.get("block_stories", {}) or key in self.store.data.get(
+                "story_attempts", {}
+            ):
+                continue
+            self.store.data.setdefault("story_attempts", {})[key] = self.engine.now().isoformat()
+            await self.store.commit()
+            try:
+                await self.generate_block_story(block)
+            except Exception:
+                self.ctx.logger.warning("阶段故事未生成，保留原日程；可在面板手动重试")

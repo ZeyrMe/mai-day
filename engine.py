@@ -92,6 +92,14 @@ class Engine:
         live_blocks = {row["id"] for row in data["manual"]}
         for key in ("plans", "future_revisions"):
             live_blocks.update(row["id"] for plan in data.get(key, {}).values() for row in plan["blocks"])
+        data["block_stories"] = {
+            key: row
+            for key, row in data.get("block_stories", {}).items()
+            if row.get("end", "")[:10] >= day_cutoff
+        }
+        data["story_attempts"] = {
+            key: stamp for key, stamp in data.get("story_attempts", {}).items() if stamp[:10] >= day_cutoff
+        }
         data["overlays"] = {
             key: row
             for key, row in data["overlays"].items()
@@ -248,14 +256,16 @@ class Engine:
             "calendar": context or {},
         }
 
-    def effective_blocks(self, now, until=None):
+    def effective_blocks(self, now, until=None, contexts=None):
         day = self.calendar_date(now)
         rows = []
         max_offset = max(1, (self.calendar_date(until) - day).days) if until else 1
         plans = []
         for offset in range(-1, max_offset + 1):
             target = day + timedelta(days=offset)
-            plan = self.store.data["plans"].get(target.isoformat()) or self.draft(target)
+            plan = self.store.data["plans"].get(target.isoformat()) or self.draft(
+                target, (contexts or {}).get(target.isoformat())
+            )
             plans.append(plan)
             rows.extend({**row} for row in plan["blocks"])
         rows.extend(
@@ -442,12 +452,14 @@ class Engine:
                 previous.get("title", ""),
                 now,
                 event_id=f"end:{previous.get('block_id')}:{previous.get('start')}",
+                block=previous.get("block", {}),
             )
         self.store.data["last_state"] = {
             "sleeping": state["sleeping"],
             "block_id": state["current_block"]["id"],
             "title": state["current_block"]["title"],
             "start": state["current_block"].get("start", ""),
+            "block": dict(state["current_block"]),
         }
         self.store.mark_dirty()
         return state, previous
@@ -600,15 +612,77 @@ class Engine:
         )
         return future
 
-    def availability(self, start, end):
+    def availability(self, start, end, contexts=None, appointments=None):
         now = self.now()
         left = parse(start)
         right = parse(end) if end else left + timedelta(hours=1)
         if left.tzinfo is None or right.tzinfo is None or right <= left:
             raise ValueError("需要有时区且结束晚于开始的时段")
-        if left < now or right > now + timedelta(days=7):
-            raise ValueError("仅检查未来七天内的时段")
-        rows = self.effective_blocks(now, right)
+        if left < now or right > now + timedelta(days=365) or right - left > timedelta(days=7):
+            raise ValueError("检查未来365天内、长度不超过7天的时段")
+        if right > now + timedelta(days=7):
+            contexts = contexts or {}
+            week = self.config.preset_map[self.config.preset]
+            rows = []
+            for offset in range(
+                -1, (right.astimezone(self.zone).date() - left.astimezone(self.zone).date()).days + 1
+            ):
+                day = left.astimezone(self.zone).date() + timedelta(days=offset)
+                context = contexts.get(day.isoformat(), {})
+                weekend = not context.get("is_workday", day.weekday() < 5)
+                blocks = week.override_map.get(
+                    str(day.isoweekday()), week.weekend if weekend else week.weekdays
+                )
+                rows.extend(
+                    self.block_row(day, block, f"forecast:{day}:{i}") for i, block in enumerate(blocks)
+                )
+                rows.extend(
+                    self.block_row(day, extra.block, f"forecast:{day}:extra:{i}")
+                    for i, extra in enumerate(self.config.extras)
+                    if not extra.date or extra.date == day.isoformat()
+                )
+            confirmed = [
+                *self.store.data["manual"],
+                *self.store.data.get("calendar_todos", {}).values(),
+                *(appointments or []),
+            ]
+            hits = [row for row in confirmed if left < parse(row["end"]) and parse(row["start"]) < right]
+            hard = [
+                row for row in hits if row.get("flexibility") == "locked" or not row.get("negotiable", True)
+            ]
+            predicted = [row for row in rows if left < parse(row["end"]) and parse(row["start"]) < right]
+            valid = all(
+                contexts.get((left.astimezone(self.zone).date() + timedelta(days=i)).isoformat(), {}).get(
+                    "valid", False
+                )
+                for i in range(
+                    (right.astimezone(self.zone).date() - left.astimezone(self.zone).date()).days + 1
+                )
+            )
+            status = (
+                "conflict_locked"
+                if hard
+                else "uncertain"
+                if not valid
+                else "likely_busy"
+                if hits or any(row["sleeping"] or row["flexibility"] != "open" for row in predicted)
+                else "likely_free"
+                if predicted
+                else "uncertain"
+            )
+            return {
+                "availability": status,
+                "horizon": "far",
+                "conflicts": hard or hits,
+                "predicted_blocks": predicted,
+                "free_windows": [],
+                "basis": "已确认的约定冲突"
+                if hard
+                else "按目标日休班与周模板推断，尚未生成实际日程"
+                if valid
+                else "目标日调休资料不可验证，仅供参考",
+            }
+        rows = self.effective_blocks(now, right, contexts)
         conflicts = [row for row in rows if left < parse(row["end"]) and parse(row["start"]) < right]
         hard = [row for row in conflicts if row["flexibility"] == "locked" or not row.get("negotiable", True)]
         status = (
@@ -626,7 +700,7 @@ class Engine:
             for row in rows
             if row["flexibility"] == "open" and left < parse(row["end"]) and parse(row["start"]) < right
         ]
-        return {"availability": status, "conflicts": conflicts, "free_windows": free}
+        return {"availability": status, "horizon": "near", "conflicts": conflicts, "free_windows": free}
 
     def free(self, stream_id, now=None, *, ignore_lease=False):
         now = now or self.now()
@@ -716,4 +790,6 @@ def initial_state():
         "settlements": {},
         "shared_at": {},
         "greetings": {},
+        "block_stories": {},
+        "story_attempts": {},
     }

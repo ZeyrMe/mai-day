@@ -15,10 +15,11 @@ from .config_models import Block, Config
 from .coordination import Coordination
 from .ecosystem import ChatIdentity, EcosystemMixin
 from .engine import Engine, initial_state, parse
+from .narrative import NarrativeMixin
 from .runtime import StateFile, identity, inject, optional_api, render, result, send_receipt, send_succeeded
 
 
-class Plugin(EcosystemMixin, MaiBotPlugin):
+class Plugin(NarrativeMixin, EcosystemMixin, MaiBotPlugin):
     config_model = Config
     setup_hint = "请先选择符合人设的作息模板（学生党、上班族、夜猫子或自定义），再开启「启用生活状态」。"
     config_widgets = EcosystemMixin.config_widgets + [
@@ -51,6 +52,7 @@ class Plugin(EcosystemMixin, MaiBotPlugin):
         self.timeline_image = None
         self.widget_task = None
         self.own_user_id = ""
+        self.story_task = None
 
     def console_text(self):
         if not self.config.enabled:
@@ -81,6 +83,10 @@ class Plugin(EcosystemMixin, MaiBotPlugin):
         self.task = asyncio.create_task(self.loop(), name="zeyr-mai-day")
 
     async def on_unload(self):
+        if self.story_task:
+            self.story_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await self.story_task
         if self.widget_task:
             self.widget_task.cancel()
             with contextlib.suppress(asyncio.CancelledError):
@@ -141,21 +147,40 @@ class Plugin(EcosystemMixin, MaiBotPlugin):
             plan["routine"] = (routine or {}).get("entries", [])
             if self.config.daily_polish.enabled:
                 plan["polish_attempted"] = True
+                # Persist the attempt before awaiting: restarts cannot repeat today's model call.
+                self.store.data["plans"][key] = plan
+                await self.store.commit()
                 try:
+                    background = await self.narrative_background()
+                    yesterday = [
+                        row["summary"]
+                        for row in self.store.data.get("block_stories", {}).values()
+                        if row.get("end", "")[:10] == (day - timedelta(days=1)).isoformat()
+                    ][-2:]
                     async with asyncio.timeout(self.config.daily_polish.timeout_seconds):
                         response = await self.ctx.llm.generate(
                             render(
                                 self.config.daily_polish.instruction,
-                                material=json.dumps(plan, ensure_ascii=False),
+                                material=json.dumps(
+                                    {
+                                        "plan": plan,
+                                        "background": background,
+                                        "day_kind": self.day_kind(day, context or {}),
+                                        "yesterday": yesterday,
+                                    },
+                                    ensure_ascii=False,
+                                ),
                             ),
                             model=self.config.daily_polish.model_task,
                         )
                     titles = json.loads(str(response.get("response") or response.get("text") or ""))
+                    if not isinstance(titles, dict):
+                        raise ValueError("每日意图应返回JSON对象")
                     for row in plan["blocks"]:
-                        if row["flexibility"] != "locked" and isinstance(titles.get(row["id"]), str):
-                            row["title"] = titles[row["id"]][:100]
+                        if not row["sleeping"] and isinstance(titles.get(row["id"]), str):
+                            row["intent"] = titles[row["id"]][:100]
                 except Exception:
-                    self.ctx.logger.warning("每日润色未成功，保留原始标题")
+                    self.ctx.logger.warning("每日意图未生成，保留原始日程")
             self.store.data["plans"].setdefault(key, plan)
             self.store.mark_dirty()
         self.calendar_checked = key
@@ -171,6 +196,8 @@ class Plugin(EcosystemMixin, MaiBotPlugin):
                 if self.config.enabled:
                     await self.prepare_day()
                     state, previous = self.engine.transition()
+                    if not self.story_task or self.story_task.done():
+                        self.story_task = asyncio.create_task(self.backfill_stories(), name="mai-day-stories")
                     self.engine.prune_history(self.engine.now())
                     if previous:
                         await self.coordination.catchup(state["sleeping"], previous)
@@ -280,7 +307,12 @@ class Plugin(EcosystemMixin, MaiBotPlugin):
                 for tool in kwargs.get("tool_definitions", [])
                 if tool.get("function", {}).get("name") not in ("reply", "send_emoji")
             ]
-        return inject(kwargs, "mai-day", state["anchor"], self.config.hint_chars)
+        return inject(
+            kwargs,
+            "mai-day",
+            self.narrative_hint(state),
+            min(200, self.config.hint_chars + (160 if self.recent_stories() else 0)),
+        )
 
     @HookHandler("maisaka.replyer.before_request", order=HookOrder.LATE)
     async def replyer(self, **kwargs):
@@ -296,7 +328,12 @@ class Plugin(EcosystemMixin, MaiBotPlugin):
             self.stream_observation(stream) or (state["sleeping"] and self.config.sleep_silence)
         ):
             return {"action": "abort", "custom_result": {"reason": state["phase"]}}
-        return inject(kwargs, "mai-day", state["anchor"], self.config.hint_chars)
+        return inject(
+            kwargs,
+            "mai-day",
+            self.narrative_hint(state),
+            min(200, self.config.hint_chars + (160 if self.recent_stories() else 0)),
+        )
 
     @staticmethod
     def text_key(text):
@@ -444,7 +481,7 @@ class Plugin(EcosystemMixin, MaiBotPlugin):
         now = self.engine.now()
         if start:
             try:
-                return result(self.sanitize_projection(self.engine.availability(start, end)))
+                return await self.api_availability(start, end)
             except ValueError as exc:
                 return result(error=str(exc))
         if event_text:
@@ -462,7 +499,7 @@ class Plugin(EcosystemMixin, MaiBotPlugin):
                     stream_id=chat.stream_id,
                 )
             )
-        data = {}
+        data = {"recent_stories": self.recent_stories()}
         if scope in ("all", "plan"):
             today = self.engine.calendar_date(now)
             data["plan"] = self.store.data["plans"].get(today.isoformat()) or self.engine.draft(today)
@@ -529,7 +566,72 @@ class Plugin(EcosystemMixin, MaiBotPlugin):
         if not self.config.enabled:
             return result(error="作息插件已停用")
         try:
-            return result(self.sanitize_projection(self.engine.availability(start, end)))
+            left = parse(start)
+            right = parse(end) if end else left + timedelta(hours=1)
+            now = self.engine.now()
+            if (
+                left.tzinfo is None
+                or right.tzinfo is None
+                or left < now
+                or right <= left
+                or right > now + timedelta(days=365)
+                or right - left > timedelta(days=7)
+            ):
+                raise ValueError("需要未来365天内、长度不超过7天的带时区时段")
+            day = left.astimezone(self.engine.zone).date()
+            first = day - timedelta(days=1)
+            count = (right.astimezone(self.engine.zone).date() - first).days + 1
+            contexts_list = await asyncio.gather(
+                *(
+                    optional_api(
+                        self.ctx,
+                        "zeyr.mai-calendar.get_day_context",
+                        date=(first + timedelta(days=i)).isoformat(),
+                    )
+                    for i in range(count)
+                )
+            )
+            contexts = {
+                (first + timedelta(days=i)).isoformat(): context or {}
+                for i, context in enumerate(contexts_list)
+            }
+            todos = await optional_api(
+                self.ctx, "zeyr.mai-calendar.get_schedulable_todos", date=first.isoformat(), days=count
+            )
+            items = [
+                {
+                    **row,
+                    "id": f"todo:{row['id']}",
+                    "title": "有安排",
+                    "sleeping": False,
+                    "flexibility": "locked"
+                    if row.get("ownership") == "mutual"
+                    else row.get("flexibility", "soft"),
+                    "negotiable": row.get("ownership") != "mutual" and row.get("flexibility") != "locked",
+                }
+                for row in (todos or {}).get("items", [])
+            ]
+            if right <= now + timedelta(days=7):
+                # Overlay only this query's appointments, never replace the global calendar cache.
+                original = self.store.data.get("calendar_todos")
+                retained = {
+                    key: row
+                    for key, row in (original or {}).items()
+                    if not todos
+                    or row["start"][:10] < first.isoformat()
+                    or row["start"][:10] > right.astimezone(self.engine.zone).date().isoformat()
+                }
+                self.store.data["calendar_todos"] = {**retained, **{row["id"]: row for row in items}}
+                try:
+                    answer = self.engine.availability(start, end, contexts, items)
+                finally:
+                    if original is None:
+                        self.store.data.pop("calendar_todos", None)
+                    else:
+                        self.store.data["calendar_todos"] = original
+            else:
+                answer = self.engine.availability(start, end, contexts, items)
+            return result(self.sanitize_projection(answer))
         except ValueError as exc:
             return result(error=str(exc))
 
@@ -756,7 +858,14 @@ class Plugin(EcosystemMixin, MaiBotPlugin):
     @API("panel_snapshot", public=True, version="1")
     async def api_panel_snapshot(self, date: str = "", **kwargs):
         if not self.config.enabled:
-            return result({"enabled": False, "ready": bool(self.engine), "setup_hint": self.setup_hint})
+            return result(
+                {
+                    "enabled": False,
+                    "ready": bool(self.engine),
+                    "setup_hint": self.setup_hint,
+                    "scope_summary": self.config.scope.model_dump(),
+                }
+            )
         if not self.engine or not self.store:
             return result({"enabled": bool(self.config.enabled), "ready": False})
         now = self.engine.now()
@@ -821,6 +930,12 @@ class Plugin(EcosystemMixin, MaiBotPlugin):
                 "calendar_date": today.isoformat(),
                 "state": state,
                 "effective_blocks": blocks,
+                "block_stories": self.store.data.get("block_stories", {}),
+                "day_kind": self.day_kind(
+                    today, (self.store.data["plans"].get(today.isoformat()) or {}).get("calendar", {})
+                ),
+                "scope_summary": self.config.scope.model_dump(),
+                "observation_groups": [row.model_dump() for row in self.config.passive_observation_groups],
                 "week_template": week_template,
                 "events": events,
                 "catchup": catchup,
@@ -840,6 +955,40 @@ class Plugin(EcosystemMixin, MaiBotPlugin):
         data = dict(payload or {})
         now = self.engine.now()
         try:
+            if action in ("save_story", "generate_story"):
+                block_id = str(data.get("block_id") or "")
+                block = next(
+                    (row for row in self.engine.effective_blocks(now) if row["id"] == block_id), None
+                )
+                if not block:
+                    block = next(
+                        (
+                            event["block"]
+                            for event in reversed(self.store.data["events"])
+                            if event.get("block", {}).get("id") == block_id
+                        ),
+                        None,
+                    )
+                if not block:
+                    raise ValueError("找不到该时段")
+                if action == "generate_story":
+                    return result({"story": await self.generate_block_story(block)})
+                summary = str(data.get("summary") or "").strip()
+                if not 1 <= len(summary) <= 80:
+                    raise ValueError("故事须为1至80字")
+                if block.get("sleeping") or parse(block["start"]) > now:
+                    raise ValueError("只能编辑已开始的非睡眠时段")
+                story = {
+                    "block_id": block_id,
+                    "start": block["start"],
+                    "end": block["end"],
+                    "summary": summary,
+                    "mood": str(data.get("mood") or "")[:30],
+                    "locked_by_user": True,
+                }
+                self.store.data.setdefault("block_stories", {})[block_id] = story
+                await self.store.commit()
+                return result({"story": story})
             if action == "wake_now":
                 minutes = data.get("minutes")
                 until = await self.wake_temporarily(minutes=minutes)
@@ -877,6 +1026,16 @@ class Plugin(EcosystemMixin, MaiBotPlugin):
             return result(error=f"未知操作: {action}")
         except (TypeError, ValueError, KeyError) as exc:
             return result(error=str(exc))
+
+    @staticmethod
+    def day_kind(day, context):
+        if context.get("day_kind"):
+            return context["day_kind"]
+        if context.get("is_workday") is True:
+            return "调休补班" if day.weekday() >= 5 else "普通工作日"
+        if context.get("is_workday") is False:
+            return "法定假日" if context.get("events_today") or day.weekday() < 5 else "普通周末"
+        return "普通周末" if day.weekday() >= 5 else "普通工作日"
 
 
 def create_plugin():

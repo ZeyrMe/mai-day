@@ -92,7 +92,14 @@ normalization_alpha = 0.05
 enabled = false
 model_task = ""
 timeout_seconds = 30
-instruction = "把材料中日程的 title 润色成更自然生动的日常短语，绝对不要改时间、刚度和约定内容。只返回 JSON 对象，键为 id，值为新短标题。资料：{material}"
+instruction = "根据背景人设、今日性质、历法和昨日收尾，为每个非睡眠块写一句简短的今日意图。意图是打算，不是已经发生的事实；不编造具体人物、地点或约定，不改标题、时间和刚度。只返回 JSON 对象，键为块 id，值为意图字符串。材料：{material}"
+
+[story_backfill]
+enabled = false
+model_task = ""
+min_block_minutes = 45
+timeout_seconds = 30
+instruction = "根据材料补写已结束时段的平实经过。遵守人设与原意图；联动事件是事实，意图不等于已完成；无证据时只写笼统日常，不编造具体人物、地点、成果或聊天内容。不泄露其他会话资料。仅返回严格 JSON：{{\"summary\":\"不超过80字的经过\",\"mood\":\"可选心情\"}}。材料：{material}"
 
 [[presets]]
 overrides = []
