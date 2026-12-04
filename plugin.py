@@ -415,6 +415,8 @@ class Plugin(NarrativeMixin, EcosystemMixin, MaiBotPlugin):
             info.setdefault("additional_config", {})["zeyr_day_lease"] = grant["id"]
             return {"action": "continue", "modified_kwargs": {**kwargs, "message": message}}
         expires = self.service_grants.pop((stream, self.text_key(text)), None)
+        if not expires and (not text.strip() or text.strip() == "[图片]"):
+            expires = self.service_grants.pop((stream, "__image__"), None)
         if expires and expires > self.engine.now():
             return {"action": "continue"}
         if self.config.sleep_silence and self.engine.state()["sleeping"]:
@@ -602,20 +604,21 @@ class Plugin(NarrativeMixin, EcosystemMixin, MaiBotPlugin):
         }
 
     @API("authorize_service_send", public=True, version="1")
-    async def api_service_send(self, stream_id: str, text: str, **kwargs):
+    async def api_service_send(self, stream_id: str, text: str = "", kind: str = "text", **kwargs):
         # Code-only API, never exposed as a model Tool. Authorization expires after 30 seconds.
-        if not stream_id or not text.strip() or len(text) > 10000:
+        is_image = kind == "image"
+        if not stream_id or (not is_image and (not text.strip() or len(text) > 10000)):
             return result(error="需要会话和 1–10000 字的服务消息")
         now = self.engine.now()
         self.service_grants = {key: expiry for key, expiry in self.service_grants.items() if expiry > now}
-        self.service_grants[(stream_id, self.text_key(text))] = now + timedelta(
-            seconds=self.config.service_grant_seconds
-        )
+        grant_key = (stream_id, "__image__" if is_image else self.text_key(text))
+        self.service_grants[grant_key] = now + timedelta(seconds=self.config.service_grant_seconds)
         return result({"value": True})
 
     @API("revoke_service_send", public=True, version="1")
-    async def api_revoke_service_send(self, stream_id: str, text: str, **kwargs):
-        self.service_grants.pop((stream_id, self.text_key(text)), None)
+    async def api_revoke_service_send(self, stream_id: str, text: str = "", kind: str = "text", **kwargs):
+        grant_key = (stream_id, "__image__" if kind == "image" else self.text_key(text))
+        self.service_grants.pop(grant_key, None)
         return result({"value": True})
 
     @API("check_availability", public=True, version="1")
