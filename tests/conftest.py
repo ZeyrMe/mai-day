@@ -17,3 +17,20 @@ spec.loader.exec_module(module)
 @pytest.fixture
 def plugin_class():
     return module.Plugin
+
+
+@pytest.fixture(
+    params=[
+        "{payload}",
+        "```json\n{payload}\n```",
+        "```\n{payload}\n```",
+        "```json{payload}```",
+        "```{payload}```",
+        " \n```JSON\r\n{payload}\r\n``` \t",
+        "```python\n{payload}\n```",
+        "```jsonc {payload} ```",
+    ],
+    ids=["plain", "json", "unlabelled", "inline-json", "inline-unlabelled", "crlf", "python", "jsonc"],
+)
+def json_wrap(request):
+    return lambda payload: request.param.replace("{payload}", payload)

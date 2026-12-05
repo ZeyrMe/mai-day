@@ -92,7 +92,18 @@ async def test_user_edit_wins_during_generation_and_after_restart(tmp_path):
         await p.generate_block_story(b)
 
 
-@pytest.mark.parametrize("response", ["[]", '{"summary":123}', '{"summary":""}', "not JSON"])
+@pytest.mark.parametrize(
+    "response",
+    [
+        "[]",
+        '{"summary":123}',
+        '{"summary":""}',
+        "not JSON",
+        '```json\n{"summary":"截断"}',
+        '```json\n{"summary":"正文"}\n```\n解释',
+        '```json\n{"summary":"第一块"}\n```\n```json\n{}\n```',
+    ],
+)
 async def test_invalid_model_output_preserves_existing_story(tmp_path, response):
     p = make(tmp_path)
     p.ctx.llm.generate.return_value = {"response": response}
@@ -101,13 +112,11 @@ async def test_invalid_model_output_preserves_existing_story(tmp_path, response)
     assert not p.store.data["block_stories"]
 
 
-async def test_fenced_json_and_long_summary_truncate_gracefully(tmp_path):
+async def test_fenced_json_and_long_summary_truncate_gracefully(tmp_path, json_wrap):
     p = make(tmp_path)
     long_text = "下午认真把桌面收拾得整整齐齐，还顺手冲了一杯热咖啡。" + "顺便翻了翻书架上的旧笔记。" * 6
     p.ctx.llm.generate.return_value = {
-        "response": "```json\n"
-        + json.dumps({"summary": long_text, "mood": "悠闲"}, ensure_ascii=False)
-        + "\n```"
+        "response": json_wrap(json.dumps({"summary": long_text, "mood": "悠闲"}, ensure_ascii=False))
     }
     story = await p.generate_block_story(block())
     assert 1 <= len(story["summary"]) <= 80
@@ -151,18 +160,19 @@ async def test_background_only_uses_public_profile_and_no_private_chat_text(tmp_
     assert "秘密" not in prompt and "尚未解锁" not in prompt and "private-stream" not in prompt
 
 
-async def test_daily_intents_preserve_titles_times_and_generate_once(tmp_path):
+async def test_daily_intents_preserve_titles_times_and_generate_once(tmp_path, json_wrap):
     p = make(tmp_path)
     p.config.daily_polish.enabled = True
     original = p.engine.draft(p.engine.now().date())
     intents = {row["id"]: "今天慢慢完成" for row in original["blocks"]}
-    p.ctx.llm.generate.return_value = {"response": json.dumps(intents)}
+    p.ctx.llm.generate.return_value = {"response": json_wrap(json.dumps(intents))}
     await p.prepare_day()
     plan = p.store.data["plans"]["2026-12-01"]
     assert [(r["title"], r["start"], r["end"], r["flexibility"]) for r in plan["blocks"]] == [
         (r["title"], r["start"], r["end"], r["flexibility"]) for r in original["blocks"]
     ]
     assert all(("intent" in r) == (not r["sleeping"]) for r in plan["blocks"])
+    assert all(r["intent"] == "今天慢慢完成" for r in plan["blocks"] if not r["sleeping"])
     await p.store.commit()
     p.store = module.StateFile(p.store.path, module.initial_state())
     p.engine.store = p.store

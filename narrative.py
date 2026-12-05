@@ -2,19 +2,15 @@
 
 import asyncio
 import json
-import re
 from datetime import timedelta
 
 from .engine import parse
+from .llm_json import strip_json_fence
 from .runtime import optional_api, render
 
 
 def parse_json_object(raw: str) -> dict:
-    text = str(raw or "").strip()
-    if text.startswith("```"):
-        text = re.sub(r"^```[a-zA-Z0-9_-]*\s*\n?", "", text)
-        text = re.sub(r"\n?```\s*$", "", text).strip()
-    data = json.loads(text)
+    data = json.loads(strip_json_fence(raw))
     if not isinstance(data, dict):
         raise ValueError("模型输出须为 JSON 对象")
     return data
