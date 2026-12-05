@@ -123,6 +123,12 @@ class Plugin(NarrativeMixin, EcosystemMixin, MaiBotPlugin):
     async def on_load(self):
         self.store = StateFile(self.ctx.paths.data_dir / "life.json", initial_state())
         self.engine = Engine(self.config, self.store)
+        repaired = self.engine.repair_sleep_overlays()
+        if repaired:
+            self.ctx.logger.warning(
+                "已修复 %d 条异常延睡覆盖，原值保留在生活事件中：%s", len(repaired), repaired
+            )
+            await self.store.flush()
         with contextlib.suppress(Exception):
             response = await self.ctx.config.get("bot.qq_account", "")
             self.own_user_id = (

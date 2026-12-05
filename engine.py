@@ -22,6 +22,7 @@ _EVENT_LABELS = {
     "block_end": "刚结束上一件事",
     "sleep_deferred": "聊得正热顺延入睡",
     "sleep_compensated": "昨晚晚睡补眠",
+    "sleep_overlay_repaired": "修复异常延睡记录",
     "manual_added": "新增临时安排",
     "calendar_updated": "同步日历约定",
     "future_plan_refreshed": "重排了后续软安排",
@@ -289,7 +290,8 @@ class Engine:
             "calendar": context or {},
         }
 
-    def effective_blocks(self, now, until=None, contexts=None):
+    def _schedule_blocks(self, now, until=None, contexts=None):
+        """Collect source rows before overlays and overlap projection change their times."""
         day = self.calendar_date(now)
         rows = []
         max_offset = max(1, (self.calendar_date(until) - day).days) if until else 1
@@ -334,6 +336,10 @@ class Engine:
         if calendar is not None:
             rows = [row for row in rows if not row["id"].startswith("todo:")]
             rows.extend(dict(row) for row in calendar.values() if parse(row["end"]) > now - timedelta(days=3))
+        return rows
+
+    def effective_blocks(self, now, until=None, contexts=None):
+        rows = self._schedule_blocks(now, until, contexts)
         # Delays and compensation are overlays, never mutations of the original plan.
         for row in rows:
             overlay = self.store.data["overlays"].get(row["id"], {})
@@ -479,12 +485,25 @@ class Engine:
             self.event("wake", "醒了", now, event_id=f"wake:{now.isoformat()}")
         elif previous and not previous["sleeping"] and state["sleeping"]:
             self.event("sleep", "休息了", now, event_id=f"sleep:{now.isoformat()}")
-        if previous and previous.get("block_id") != state["current_block"]["id"]:
+        previous_id = previous.get("block_id") if previous else None
+        changed = previous_id and previous_id != state["current_block"]["id"]
+        ended = changed and any(
+            item["kind"] == "block_end"
+            and (
+                item["id"] == f"end:{previous_id}"
+                or (
+                    item["id"].startswith(f"end:{previous_id}:")
+                    and item.get("block", {}).get("id") in (None, previous_id)
+                )
+            )
+            for item in self.store.data["events"]
+        )
+        if changed and not ended:
             self.event(
                 "block_end",
                 previous.get("title", ""),
                 now,
-                event_id=f"end:{previous.get('block_id')}:{previous.get('start')}",
+                event_id=f"end:{previous_id}",
                 block=previous.get("block", {}),
             )
         self.store.data["last_state"] = {
@@ -496,6 +515,61 @@ class Engine:
         }
         self.store.mark_dirty()
         return state, previous
+
+    def _sleep_bounds(self, original, rows, compensation):
+        """All limits belong to the immutable source night, including after midnight."""
+        start, end = parse(original["start"]), parse(original["end"])
+        deadline = min(self.hard_bedtime(start), end)
+        compensated_end = end + timedelta(minutes=compensation)
+        for anchor in rows:
+            if anchor["flexibility"] != "locked":
+                continue
+            left, right = parse(anchor["start"]), parse(anchor["end"])
+            if start <= left:
+                deadline = min(deadline, left)
+            if right > end:
+                compensated_end = min(compensated_end, max(end, left))
+        return deadline, compensated_end
+
+    def repair_sleep_overlays(self, now=None):
+        """Bound persisted legacy deferrals; preserve the old values in an audit event."""
+        data = self.store.data
+        rows = [row for plan in data["plans"].values() for row in plan["blocks"]]
+        rows += [row for plan in data.get("future_revisions", {}).values() for row in plan["blocks"]]
+        rows += data["manual"]
+        if data.get("calendar_todos") is not None:
+            rows = [row for row in rows if not row["id"].startswith("todo:")]
+            rows += list(data["calendar_todos"].values())
+        indexed = {row["id"]: row for row in rows}
+        repaired = []
+        for key, overlay in data["overlays"].items():
+            original = indexed.get(key)
+            if not original or not original["sleeping"] or original["flexibility"] == "locked":
+                continue
+            before = dict(overlay)
+            compensation = min(
+                self.config.compensation_minutes, max(0, overlay.get("compensation_minutes", 0))
+            )
+            deadline, end = self._sleep_bounds(original, rows, compensation)
+            if "start" in overlay:
+                # A source block may itself begin after the configured hard bedtime.
+                deadline = max(parse(original["start"]), deadline)
+                overlay["start"] = min(parse(overlay["start"]), deadline).isoformat()
+            if "end" in overlay:
+                end = max(parse(original["end"]), min(parse(overlay["end"]), end))
+                overlay["end"] = end.isoformat()
+                overlay["compensation_minutes"] = max(0, (end - parse(original["end"])).total_seconds() / 60)
+            if overlay != before:
+                repaired.append(key)
+                self.event(
+                    "sleep_overlay_repaired",
+                    f"已将「{original['title']}」的延睡与补觉收窄到源计划允许的范围",
+                    now or self.now(),
+                    block_id=key,
+                    original_overlay=before,
+                    repaired_overlay=dict(overlay),
+                )
+        return repaired
 
     def defer_sleep(self, now, multiplier=1):
         settings = self.config.volatility[self.config.volatility_level]
@@ -514,13 +588,12 @@ class Engine:
         if not candidates:
             return False
         row = min(candidates, key=lambda row: row["start"])
-        original = row
-        hard = self.hard_bedtime(parse(row["start"]))
-        until = min(now + timedelta(minutes=self.config.delay_minutes * multiplier), hard, parse(row["end"]))
-        # A locked upcoming appointment always limits the deferral.
-        for anchor in rows:
-            if anchor["flexibility"] == "locked" and now < parse(anchor["start"]) < until:
-                until = parse(anchor["start"])
+        sources = self._schedule_blocks(now)
+        original = next(source for source in sources if source["id"] == row["id"])
+        hard, _ = self._sleep_bounds(original, sources, 0)
+        until = min(now + timedelta(minutes=self.config.delay_minutes * multiplier), hard)
+        # Minute precision prevents every message from adding seconds of debt and event noise.
+        until = until.replace(second=0, microsecond=0)
         if until <= parse(row["start"]):
             return False
         shift = (until - parse(row["start"])).total_seconds() / 60
@@ -530,18 +603,18 @@ class Engine:
             self.store.data["sleep_debt_minutes"] = min(
                 self.config.max_debt_minutes, self.store.data["sleep_debt_minutes"] + shift
             )
-            original_end = parse(original["end"])
-            compensated_end = original_end + timedelta(
-                minutes=min(self.config.compensation_minutes, self.store.data["sleep_debt_minutes"])
+            _, compensated_end = self._sleep_bounds(
+                original,
+                sources,
+                min(self.config.compensation_minutes, self.store.data["sleep_debt_minutes"]),
             )
-            for anchor in rows:
-                if anchor["flexibility"] == "locked" and original_end <= parse(anchor["start"]):
-                    compensated_end = min(compensated_end, parse(anchor["start"]))
             overlay["end"] = compensated_end.isoformat()
-            overlay["compensation_minutes"] = max(0, (compensated_end - original_end).total_seconds() / 60)
+            overlay["compensation_minutes"] = max(
+                0, (compensated_end - parse(original["end"])).total_seconds() / 60
+            )
         self.event(
             "sleep_deferred",
-            f"原定 {parse(row['start']).astimezone(self.zone).strftime('%H:%M')} 入睡，顺延到 {until.astimezone(self.zone).strftime('%H:%M')}",
+            f"原定 {parse(original['start']).astimezone(self.zone).strftime('%H:%M')} 入睡，顺延到 {until.astimezone(self.zone).strftime('%H:%M')}",
             now,
             event_id=f"delay:{row['id']}:{until.isoformat()}",
             block_id=row["id"],
