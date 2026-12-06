@@ -117,7 +117,7 @@ class Plugin(NarrativeMixin, EcosystemMixin, MaiBotPlugin):
         return (
             f"作息模板：{preset_labels.get(active_preset, active_preset)} · 波动感：{vol_labels.get(self.config.volatility_level, self.config.volatility_level)}\n"
             f"当下状态：{phase}（正在「{title}」） · 昨晚累积睡眠债：{debt} 分钟\n"
-            "私聊睡觉时会拦截回复不发消息，但收到私聊仍会消耗一次模型判断。"
+            "私聊与专注模式的睡眠停思考需要宿主支持规划暂停；第三方戳人与贴表情需接入互动策略。"
         )
 
     async def on_load(self):
@@ -355,6 +355,32 @@ class Plugin(NarrativeMixin, EcosystemMixin, MaiBotPlugin):
     def command_allowed(self, stream):
         return self.command_grants.get(stream, self.engine.now()) > self.engine.now()
 
+    async def interaction_policy(self, stream_id="", platform="qq", group_id="", user_id=""):
+        if not self.config.enabled or not self.engine:
+            return {"allowed": True, "reason": "disabled"}
+        route = self.store.data["routes"].get(stream_id, {})
+        chat = {"platform": platform, "group_id": group_id, "user_id": user_id, **route}
+        chat["session_id"] = stream_id
+        if group_id:
+            chat["group_id"] = group_id
+        if user_id:
+            chat["user_id"] = user_id
+        if (
+            self.observation(chat["platform"], chat.get("group_id", ""))
+            or self.stream_observation(stream_id)
+            or (chat["platform"], chat.get("group_id", "")) in self.observation_peers
+        ):
+            return {"allowed": False, "reason": "observation_only"}
+        if not await self.in_scope(chat, stream_id=stream_id):
+            return {"allowed": True, "reason": "outside_scope"}
+        if self.config.sleep_silence and self.engine.state()["sleeping"]:
+            return {"allowed": False, "reason": "sleep"}
+        return {"allowed": True, "reason": "awake"}
+
+    @API("get_interaction_policy", public=True, version="1")
+    async def api_interaction_policy(self, stream_id="", platform="qq", group_id="", user_id="", **kwargs):
+        return result(await self.interaction_policy(stream_id, platform, group_id, user_id))
+
     @HookHandler("maisaka.planner.before_request", order=HookOrder.LATE)
     async def planner(self, **kwargs):
         if not await self.in_scope(**kwargs):
@@ -363,19 +389,34 @@ class Plugin(NarrativeMixin, EcosystemMixin, MaiBotPlugin):
             return {"action": "continue"}
         state = self.engine.state()
         stream = str(kwargs.get("session_id") or "")
-        if (state["sleeping"] and self.config.sleep_silence) or self.stream_observation(stream):
-            await self.coordination.silence_stream(stream)
+        policy = await self.interaction_policy(stream)
+        if not policy["allowed"]:
+            # Frequency handoff must not outlive the Planner hook's deadline.
+            with contextlib.suppress(TimeoutError):
+                async with asyncio.timeout(0.5):
+                    await self.coordination.silence_stream(stream)
             kwargs["tool_definitions"] = [
                 tool
                 for tool in kwargs.get("tool_definitions", [])
-                if tool.get("function", {}).get("name") not in ("reply", "send_emoji")
+                if tool.get("function", {}).get("name")
+                not in (
+                    "reply",
+                    "send_emoji",
+                    "send_poke",
+                    "react_emoji",
+                    "open_private_chat",
+                    "forward_messages",
+                )
             ]
-        return inject(
+        response = inject(
             kwargs,
             "mai-day",
             self.narrative_hint(state),
             min(200, self.config.hint_chars + (160 if self.recent_stories() else 0)),
         )
+        if not policy["allowed"]:
+            response.update(action="abort", custom_result={"reason": policy["reason"]})
+        return response
 
     @HookHandler("maisaka.replyer.before_request", order=HookOrder.LATE)
     async def replyer(self, **kwargs):
@@ -720,7 +761,12 @@ class Plugin(NarrativeMixin, EcosystemMixin, MaiBotPlugin):
             for stream, value in self.coordination.owned.items()
         ]
         catchup_text = "、".join(catchup_rows) if catchup_rows else "今天醒来还没有超过门槛需要爬楼的群"
+        errors = self.coordination.lease.errors
         freq_text = "、".join(freq_rows) if freq_rows else "暂未向群聊下发频率倍率（待消息触发后更新）"
+        if errors:
+            freq_text += "；频率控制失败：" + "、".join(
+                f"{key[:12]}：{value}" for key, value in errors.items()
+            )
         return {
             **states,
             "wake_now": ConfigWidgetState(disabled=not bool(self.engine)),
@@ -730,7 +776,7 @@ class Plugin(NarrativeMixin, EcosystemMixin, MaiBotPlugin):
             "regenerate_plan": ConfigWidgetState(disabled=not self.engine),
             "catchup_status": ConfigWidgetState(
                 image=self.timeline_image,
-                text=f"醒来爬楼：{catchup_text}\n群聊频率：{freq_text}\n私聊睡觉时会拦截回复不发消息，但收到私聊仍会消耗一次模型判断。"[
+                text=f"醒来爬楼：{catchup_text}\n群聊频率：{freq_text}\n私聊与专注模式的睡眠停思考需要宿主支持规划暂停；第三方戳人与贴表情需接入互动策略。"[
                     :2000
                 ],
             ),
@@ -1030,6 +1076,7 @@ class Plugin(NarrativeMixin, EcosystemMixin, MaiBotPlugin):
                 "events": events,
                 "catchup": catchup,
                 "frequency": frequency,
+                "frequency_errors": dict(self.coordination.lease.errors),
                 "share_window": {"allowed": share_allowed, "reason": share_reason},
                 "wake_until": str(self.store.data.get("wake_until") or ""),
                 "sleep_debt_minutes": int(round(self.store.data.get("sleep_debt_minutes", 0))),

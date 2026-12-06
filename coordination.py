@@ -61,9 +61,6 @@ class Coordination:
             )
         ):
             return False
-        prior = self.owned.get(stream)
-        if prior and prior[1] == 0:
-            return True
         with contextlib.suppress(Exception):
             return await self._apply_adjust(stream, 0.0, revision=revision)
         return False
