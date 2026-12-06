@@ -410,7 +410,7 @@ class Plugin(NarrativeMixin, EcosystemMixin, MaiBotPlugin):
         return inject(
             kwargs,
             "mai-day",
-            self.narrative_hint(state, self.hint_turn_id(kwargs)),
+            self.narrative_hint(state, self.hint_turn_id(kwargs), consume=False),
             min(200, self.config.hint_chars + (160 if self.recent_stories() else 0)),
         )
 

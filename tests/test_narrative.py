@@ -311,3 +311,57 @@ def test_sleepy_hint_limit_is_tied_to_source_night_during_repeated_delays(tmp_pa
     assert p.engine.defer_sleep(now)
     now += timedelta(minutes=5)
     assert "准备睡" not in p.narrative_hint(p.engine.state(), "third")
+
+
+async def test_planner_does_not_consume_hint_budget_and_exhausted_stops_dirtying(tmp_path):
+    p = make(tmp_path)
+    p.config.low_energy.enabled = True
+    p.config.low_energy.hint_max_turns = 2
+    now = datetime.fromisoformat("2026-12-01T14:00:00+08:00")
+    p.engine.now = lambda: now
+    p.store.data["awake_since"] = (now - timedelta(hours=5)).isoformat()
+    p.store.dirty = False
+
+    for index in range(5):
+        res = await p.planner(
+            session_id="s",
+            item_schema_version=1,
+            items=[
+                {"item_type": "UserMessageItem", "meta": {"logical_turn_id": None, "item_id": f"u{index}"}}
+            ],
+        )
+        assert "犯困" in res["modified_kwargs"]["items"][0]["parts"][0]["text"]
+    assert not p.store.dirty
+    assert not p.store.data.get("hint_windows")
+
+    for index in range(2):
+        res = await p.replyer(session_id="s", reply_message_id=f"m{index}", extra_prompt="")
+        assert "犯困" in res["modified_kwargs"]["extra_prompt"]
+
+    res3 = await p.replyer(session_id="s", reply_message_id="m2", extra_prompt="")
+    assert "犯困" not in res3["modified_kwargs"]["extra_prompt"]
+
+    p.store.dirty = False
+    assert "犯困" not in p.narrative_hint(p.engine.state(), "turn4")
+    assert not p.store.dirty
+
+
+def test_long_intent_preserves_status_and_closes_parenthesis(tmp_path):
+    p = make(tmp_path)
+    p.config.hint_chars = 25
+    p.config.low_energy.enabled = True
+    p.config.low_energy.start = "19:30"
+    p.config.low_energy.end = "21:30"
+    now = datetime.fromisoformat("2026-12-01T20:00:00+08:00")
+    p.engine.now = lambda: now
+    p.store.data["awake_since"] = (now - timedelta(hours=5)).isoformat()
+    plan = p.engine.plan(now.date())
+    for row in plan["blocks"]:
+        if row["flexibility"] == "open" and not row["sleeping"]:
+            row["intent"] = "打算翻翻各种数码新品评测顺便收拾一下桌面"
+    state = p.engine.state()
+    hint = p.narrative_hint(state, "turn1")
+    assert hint.endswith("，有点犯困")
+    assert "（" in hint and "）" in hint
+    assert "打算" in hint
+    assert state["anchor"].endswith("，有点犯困") and "）" in state["anchor"]

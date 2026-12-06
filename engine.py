@@ -16,6 +16,27 @@ def parse(value):
     return datetime.fromisoformat(value)
 
 
+def format_anchor(template: str, title: str, intent: str, status: str, limit: int) -> str:
+    """Format the anchor text within limit while preserving status and closing parentheses."""
+    if limit <= 0:
+        return ""
+    clean_title = str(title or "").strip()
+    clean_intent = str(intent or "").strip()
+    clean_status = str(status or "")
+    title_budget = max(0, limit - len(clean_status))
+    if clean_intent:
+        full = f"{clean_title}（{clean_intent}）"
+        if len(full) <= title_budget:
+            fitted = full
+        elif title_budget >= len(clean_title) + 3:
+            fitted = f"{clean_title}（{clean_intent[: title_budget - len(clean_title) - 2]}）"
+        else:
+            fitted = clean_title[:title_budget]
+    else:
+        fitted = clean_title[:title_budget]
+    return render(template, title=fitted, status=clean_status)[:limit]
+
+
 _EVENT_LABELS = {
     "wake": "刚睡醒",
     "sleep": "准备睡了",
@@ -486,9 +507,13 @@ class Engine:
             "hint_minutes": hint_minutes,
             "phase": "sleep" if sleeping else "awake",
             "current_block": current,
-            "anchor": render(self.config.anchor_template, title=current["title"], status=status)[
-                : self.config.hint_chars
-            ],
+            "anchor": format_anchor(
+                self.config.anchor_template,
+                current["title"],
+                current.get("intent", ""),
+                status,
+                self.config.hint_chars,
+            ),
             "revision": self.event_revision,
             "sleep_debt_minutes": self.store.data["sleep_debt_minutes"],
             "negotiable": current.get("negotiable", current["flexibility"] != "locked"),

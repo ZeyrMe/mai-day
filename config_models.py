@@ -521,34 +521,65 @@ class LowEnergyConfig(PluginConfigBase):
 
     __ui_label__ = "低精力窗口"
     enabled: bool = Field(
-        default=False, description="启用独立低精力窗口。", json_schema_extra={"label": "启用低精力窗口"}
+        default=False,
+        description="启用独立低精力窗口。",
+        json_schema_extra={
+            "label": "启用低精力窗口",
+            "order": 1,
+            "hint": "独立于作息波动档位，默认关闭；需要午后或夜间低精力人设时开启。",
+        },
     )
     start: str = Field(
-        default="13:30", description="低精力开始时间 HH:MM。", json_schema_extra={"label": "低精力开始时间"}
+        default="13:30",
+        description="低精力开始时间 HH:MM。",
+        json_schema_extra={
+            "label": "低精力开始时间",
+            "order": 2,
+            "placeholder": "13:30",
+            "hint": "24 小时制 HH:MM，支持跨午夜时段。",
+        },
     )
     end: str = Field(
         default="15:30",
         description="低精力结束时间 HH:MM，支持跨午夜。",
-        json_schema_extra={"label": "低精力结束时间"},
+        json_schema_extra={
+            "label": "低精力结束时间",
+            "order": 3,
+            "placeholder": "15:30",
+            "hint": "24 小时制 HH:MM，早于开始时间时自动跨午夜。",
+        },
     )
     weight: float = Field(
         default=0.75,
         ge=0,
         le=1,
         description="低精力期间的额外频率倍率。",
-        json_schema_extra={"label": "低精力频率倍率"},
+        json_schema_extra={
+            "label": "低精力频率倍率",
+            "order": 4,
+            "hint": "在原有日程倍率上再乘该系数，默认 0.75。",
+        },
     )
     hint: str = Field(
         default="，有点犯困",
         description="低精力提示，留空则仅调整频率。",
-        json_schema_extra={"label": "低精力轻提示"},
+        json_schema_extra={
+            "label": "低精力轻提示",
+            "order": 5,
+            "placeholder": "，有点犯困",
+            "hint": "拼接在当前活动后面；留空表示只降发言频率、不注入犯困文案。",
+        },
     )
     hint_max_turns: int = Field(
         default=2,
         ge=0,
         le=20,
         description="单次窗口最多注入提示的轮数。",
-        json_schema_extra={"label": "单窗口提示轮数"},
+        json_schema_extra={
+            "label": "单窗口提示轮数",
+            "order": 6,
+            "hint": "单个低精力窗口内最多在几次实际回复中注入轻提示，默认 2；设为 0 表示只调频。",
+        },
     )
 
     @field_validator("start", "end")
@@ -566,7 +597,7 @@ class DailyPolishConfig(PluginConfigBase):
     __ui_label__ = "每日意图"
     enabled: bool = Field(
         default=False,
-        description="每天刚换日时根据人设与历法，为活动生成一句今日意图。",
+        description="每天刚换日时根据人设与历法，为空闲块生成今日意图或活动段。",
         json_schema_extra={
             "label": "生成每日意图",
             "order": 1,
@@ -586,30 +617,52 @@ class DailyPolishConfig(PluginConfigBase):
         json_schema_extra={"label": "意图超时秒数", "hidden": True},
     )
     mood_hint: str = Field(
-        default="", description="可选的一句话近期心情基调。", json_schema_extra={"label": "近期心情基调"}
+        default="",
+        description="可选的一句话近期心情基调。",
+        json_schema_extra={
+            "label": "近期心情基调",
+            "order": 3,
+            "placeholder": "如：最近想慢一点，周末偏宅着",
+            "hint": "留空则完全顺着人设与当天安排自由发挥。",
+        },
     )
     min_split_minutes: int = Field(
         default=120,
         ge=60,
         le=1440,
         description="允许细分的空闲块最短分钟数。",
-        json_schema_extra={"label": "允许细分最短分钟"},
+        json_schema_extra={
+            "label": "允许细分最短分钟",
+            "order": 4,
+            "hint": "达到该长度的 open 空闲块才允许拆成 1–3 段，默认 120 分钟。",
+        },
     )
     min_segment_minutes: int = Field(
         default=30,
         ge=30,
         le=480,
         description="每个活动段最短分钟数。",
-        json_schema_extra={"label": "活动段最短分钟"},
+        json_schema_extra={
+            "label": "活动段最短分钟",
+            "order": 5,
+            "hint": "拆分后每段活动的保底时长，默认 30 分钟。",
+        },
     )
     instruction: str = Field(
         default="根据完整日程骨架、公开人设、近两天的意图与故事、日历待办和近期基调，只规划非睡眠的 open 空闲块，绝不改 locked/soft 安排。意图是打算，不是既成事实；不编造具体人物或约定。返回 JSON 对象，键为块 id，值为一句意图；达到 min_split_minutes 的长空闲块也可返回 1 到 3 段数组，每段含 title、intent、minutes（合理时长，至少 min_segment_minutes）。时间由代码归一化铺满原块。材料：{material}",
         description="每日一次规划空闲块的提示语。",
         json_schema_extra={
             "label": "意图提示模板",
+            "order": 6,
             "hint": "保留 {material}；返回 id 到意图字符串或活动段数组的 JSON 对象。",
         },
     )
+
+    @model_validator(mode="after")
+    def valid_split_bounds(self):
+        if self.min_split_minutes < self.min_segment_minutes * 2:
+            raise ValueError("允许细分最短分钟不能小于活动段最短分钟的两倍")
+        return self
 
 
 class StoryBackfillConfig(PluginConfigBase):
@@ -831,7 +884,7 @@ class Config(PluginConfigBase):
         description="临时发生的小插曲大概持续几分钟。",
         json_schema_extra={
             "label": "小插曲分钟",
-            "hint": "单位：分钟（默认 20）。仅替换柔性时段前一小段，不会打断正事。",
+            "hint": "单位：分钟（默认 20）。仅替换未细分且至少 90 分钟的 open 空闲块前一小段，不会打断正事。",
         },
     )
     max_awake_hours: int = Field(
@@ -944,7 +997,7 @@ class Config(PluginConfigBase):
         description="按模板名称自定义工作日、周末与特定星期几的作息块。",
         json_schema_extra={
             "label": "作息模板明细",
-            "hint": "可展开修改 4 套预设里每块起止时间（HH:MM）、刚度（locked/soft/open）与是否睡眠时段；变更会在对应自然日底稿生效。",
+            "hint": "可展开修改 5 套预设里每块起止时间（HH:MM）、刚度（locked/soft/open）与是否睡眠时段；变更会在对应自然日底稿生效。",
         },
     )
     volatility_profiles: list[VolatilityDef] = Field(
@@ -954,7 +1007,7 @@ class Config(PluginConfigBase):
     )
     micro_events: list[str] = Field(
         default_factory=lambda: ["下楼拿个快递", "出去溜达透气", "摸鱼刷会手机", "去买杯喝的"],
-        description="柔和自由时段随机发生的生活小插曲清单。",
+        description="长空闲时段随机发生的生活小插曲清单。",
         json_schema_extra={
             "label": "随机小插曲池",
             "placeholder": "写一句日常随手动作，如：下楼拿个快递、泡杯咖啡",
@@ -1005,7 +1058,7 @@ class Config(PluginConfigBase):
         description="快要到睡眠时间前附上的小状态。",
         json_schema_extra={
             "label": "临睡轻提示",
-            "hint": "拼接在当前活动名后面（如“自由安排，有点困准备睡了”）。",
+            "hint": "拼接在当前活动名后面（如“自由安排，有点困准备睡了”）；每晚最多在 2 轮实际回复里注入，且首轮后 15 分钟停止。",
         },
     )
     waking_hint: str = Field(
@@ -1034,7 +1087,15 @@ class Config(PluginConfigBase):
     def normalize_legacy(cls, values):
         if isinstance(values, dict):
             values = dict(values)
+            section = values.get("plugin") if isinstance(values.get("plugin"), dict) else None
+            version_parts = str(section.get("config_version", "")).strip().split(".") if section else []
+            is_legacy_v1 = (
+                len(version_parts) == 3
+                and all(part.isascii() and part.isdecimal() for part in version_parts)
+                and tuple(map(int, version_parts)) < (0, 2, 0)
+            )
             legacy = {}
+            had_legacy = False
             for old, new in (
                 ("low_energy_start", "start"),
                 ("low_energy_end", "end"),
@@ -1042,12 +1103,29 @@ class Config(PluginConfigBase):
             ):
                 if old in values:
                     legacy[new] = values.pop(old)
+                    had_legacy = True
             if isinstance(values.get("weights"), dict) and "low_energy" in values["weights"]:
                 weights = dict(values["weights"])
                 legacy["weight"] = weights.pop("low_energy")
                 values["weights"] = weights
-            if legacy:
-                values["low_energy"] = {"enabled": True, **legacy, **values.get("low_energy", {})}
+                had_legacy = True
+            if is_legacy_v1 and legacy.get("hint") in _LEGACY_DEFAULTS["low_energy_hint"]:
+                legacy.pop("hint", None)
+            if had_legacy:
+                energy_map = {row.name: row.energy for row in volatility()}
+                if isinstance(values.get("volatility"), dict):
+                    for name, row in values["volatility"].items():
+                        if isinstance(row, dict) and "energy" in row:
+                            energy_map[name] = bool(row["energy"])
+                if isinstance(values.get("volatility_profiles"), list):
+                    for row in values["volatility_profiles"]:
+                        if isinstance(row, dict) and "name" in row and "energy" in row:
+                            energy_map[row["name"]] = bool(row["energy"])
+                legacy_energy = energy_map.get(values.get("volatility_level", "natural"), True)
+                existing_low_energy = (
+                    values.get("low_energy") if isinstance(values.get("low_energy"), dict) else {}
+                )
+                values["low_energy"] = {"enabled": bool(legacy_energy), **legacy, **existing_low_energy}
         old_polish = "把材料中日程的 title 润色成更自然生动的日常短语，绝对不要改时间、刚度和约定内容。只返回 JSON 对象，键为 id，值为新短标题。资料：{material}"
         if (
             isinstance(values, dict)

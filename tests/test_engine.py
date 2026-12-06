@@ -309,3 +309,35 @@ def test_replan_retains_remaining_segments_of_an_activity_already_started(engine
     engine.replan_future(day, at("2026-11-26T19:30"))
     assert second["id"] not in engine.store.data["future_revisions"][day.isoformat()]["suppressed"]
     assert engine.state(at("2026-11-26T20:30"))["current_block"]["title"] == "收拾桌面"
+
+
+def test_legacy_low_energy_respects_volatility_energy_and_upgrades_v1_hint():
+    from pydantic import ValidationError
+    from test_mai_day.config_models import DailyPolishConfig
+
+    fixed = module.Plugin()
+    fixed.set_plugin_config(
+        {
+            "plugin": {"config_version": "0.1.0"},
+            "volatility_level": "fixed",
+            "low_energy_start": "13:00",
+            "low_energy_end": "15:00",
+            "low_energy_hint": "，有点困",
+        }
+    )
+    assert not fixed.config.low_energy.enabled
+    assert fixed.config.low_energy.hint == "，有点犯困"
+
+    natural = module.Plugin()
+    natural.set_plugin_config(
+        {
+            "plugin": {"config_version": "0.1.0"},
+            "volatility_level": "natural",
+            "low_energy_hint": "，有点困",
+        }
+    )
+    assert natural.config.low_energy.enabled
+    assert natural.config.low_energy.hint == "，有点犯困"
+
+    with pytest.raises(ValidationError):
+        DailyPolishConfig(min_split_minutes=60, min_segment_minutes=45)
