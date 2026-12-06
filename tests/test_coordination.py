@@ -186,3 +186,32 @@ async def test_observation_group_always_silenced_and_cold_start_message_silences
     }
     await p.observe_message(message=msg)
     p.ctx.frequency.set_adjust.assert_any_await("cold_stream", 0.0)
+
+
+async def test_low_energy_without_text_still_reduces_frequency_on_fixed_schedule(tmp_path):
+    p = make(tmp_path)
+    p.engine.now = lambda: datetime.fromisoformat("2026-11-27T14:00:00+08:00")
+    p.config.low_energy.enabled = True
+    p.config.low_energy.weight = 0.5
+    p.config.low_energy.hint = ""
+    current = {"value": 1.0}
+
+    async def set_adjust(stream, value):
+        current["value"] = value
+        return True
+
+    p._set_context(
+        SimpleNamespace(
+            api=SimpleNamespace(get=AsyncMock(return_value=None)),
+            frequency=SimpleNamespace(
+                get_adjust=AsyncMock(side_effect=lambda _: {"success": True, "value": current["value"]}),
+                set_adjust=AsyncMock(side_effect=set_adjust),
+            ),
+        )
+    )
+    p.store.data["routes"]["s"] = {"platform": "qq", "group_id": "g"}
+    await p.coordination.frequency()
+    assert current["value"] == pytest.approx(p.config.weights.locked * 0.5)
+    p.config.low_energy.enabled = False
+    await p.coordination.frequency()
+    assert current["value"] == pytest.approx(p.config.weights.locked)

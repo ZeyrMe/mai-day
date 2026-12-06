@@ -79,7 +79,7 @@ class Coordination:
         if sleeping_silent:
             day = 0
         elif state.get("low_energy"):
-            day *= p.config.weights.low_energy
+            day *= p.config.low_energy.weight
         for stream, route in list(p.store.data["routes"].items()):
             if not route.get("group_id"):
                 await self.restore(stream)

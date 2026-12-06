@@ -215,11 +215,21 @@ class Plugin(NarrativeMixin, EcosystemMixin, MaiBotPlugin):
                 await self.store.commit()
                 try:
                     background = await self.narrative_background()
-                    yesterday = [
-                        row["summary"]
-                        for row in self.store.data.get("block_stories", {}).values()
-                        if row.get("end", "")[:10] == (day - timedelta(days=1)).isoformat()
-                    ][-2:]
+                    since = (day - timedelta(days=2)).isoformat()
+                    history = {
+                        "intents": [
+                            self.sanitize_projection(row)
+                            for stamp, previous in sorted(self.store.data["plans"].items())
+                            if since <= stamp < key
+                            for row in previous["blocks"]
+                            if row.get("intent")
+                        ],
+                        "stories": [
+                            row
+                            for row in self.store.data.get("block_stories", {}).values()
+                            if since <= row.get("end", "")[:10] < key
+                        ],
+                    }
                     async with asyncio.timeout(self.config.daily_polish.timeout_seconds):
                         response = await self.ctx.llm.generate(
                             render(
@@ -229,7 +239,15 @@ class Plugin(NarrativeMixin, EcosystemMixin, MaiBotPlugin):
                                         "plan": plan,
                                         "background": background,
                                         "day_kind": self.day_kind(day, context or {}),
-                                        "yesterday": yesterday,
+                                        "history": history,
+                                        "calendar": self.narrative_calendar(context),
+                                        "appointments": [
+                                            self.sanitize_projection(row)
+                                            for row in (todos or {}).get("items", [])
+                                        ],
+                                        "mood_hint": self.config.daily_polish.mood_hint,
+                                        "min_split_minutes": self.config.daily_polish.min_split_minutes,
+                                        "min_segment_minutes": self.config.daily_polish.min_segment_minutes,
                                     },
                                     ensure_ascii=False,
                                 ),
@@ -237,9 +255,7 @@ class Plugin(NarrativeMixin, EcosystemMixin, MaiBotPlugin):
                             model=self.config.daily_polish.model_task,
                         )
                     titles = parse_json_object(response.get("response") or response.get("text") or "")
-                    for row in plan["blocks"]:
-                        if not row["sleeping"] and isinstance(titles.get(row["id"]), str):
-                            row["intent"] = titles[row["id"]][:100]
+                    self.polish_open_blocks(plan, titles)
                 except Exception:
                     self.ctx.logger.warning("每日意图未生成，保留原始日程")
             self.store.data["plans"].setdefault(key, plan)
@@ -355,6 +371,19 @@ class Plugin(NarrativeMixin, EcosystemMixin, MaiBotPlugin):
     def command_allowed(self, stream):
         return self.command_grants.get(stream, self.engine.now()) > self.engine.now()
 
+    @staticmethod
+    def hint_turn_id(kwargs):
+        turn = kwargs.get("logical_turn_id") or kwargs.get("reply_message_id")
+        if not turn:
+            for item in reversed(kwargs.get("items", [])):
+                if item.get("item_type") == "UserMessageItem":
+                    meta = item.get("meta") or {}
+                    turn = meta.get("logical_turn_id") or meta.get("item_id")
+                    if turn:
+                        break
+        stream = kwargs.get("session_id") or kwargs.get("stream_id") or ""
+        return f"{stream}:{turn}" if turn else ""
+
     @HookHandler("maisaka.planner.before_request", order=HookOrder.LATE)
     async def planner(self, **kwargs):
         if not await self.in_scope(**kwargs):
@@ -381,28 +410,26 @@ class Plugin(NarrativeMixin, EcosystemMixin, MaiBotPlugin):
         return inject(
             kwargs,
             "mai-day",
-            self.narrative_hint(state),
+            self.narrative_hint(state, self.hint_turn_id(kwargs)),
             min(200, self.config.hint_chars + (160 if self.recent_stories() else 0)),
         )
 
     @HookHandler("maisaka.replyer.before_request", order=HookOrder.LATE)
     async def replyer(self, **kwargs):
+        if kwargs.get("request_type") == "plugin.replyer":
+            return {"action": "continue"}
         if not await self.in_scope(**kwargs):
             return {"action": "continue"}
         if not self.config.enabled:
             return {"action": "continue"}
-        # Background document generation does not itself speak; the send guard still applies.
-        document = kwargs.get("request_type") == "plugin.replyer"
         state = self.engine.state()
         stream = str(kwargs.get("session_id") or kwargs.get("stream_id") or "")
-        if not document and (
-            self.stream_observation(stream) or (state["sleeping"] and self.config.sleep_silence)
-        ):
+        if self.stream_observation(stream) or (state["sleeping"] and self.config.sleep_silence):
             return {"action": "abort", "custom_result": {"reason": state["phase"]}}
         return inject(
             kwargs,
             "mai-day",
-            self.narrative_hint(state),
+            self.narrative_hint(state, self.hint_turn_id(kwargs)),
             min(200, self.config.hint_chars + (160 if self.recent_stories() else 0)),
         )
 

@@ -47,7 +47,17 @@ def item_text(items: list[dict]) -> str:
 def inject(kwargs: dict, plugin_id: str, text: str, limit: int) -> dict:
     if not text or limit <= 0:
         return {"action": "continue", "modified_kwargs": kwargs}
+    headings = {
+        "mai-day": "你此刻的作息背景（仅背景感知，不必每句都提）：",
+        "mai-profile": "人设参考：",
+        "mai-circle": "当前对话人物关系参考：",
+        "mai-calendar": "日历参考：",
+        "mai-insights": "见闻参考：",
+    }
+    heading = headings.get(plugin_id, "背景参考：")
     if "items" in kwargs:
+        if plugin_id == "mai-day":
+            heading = "你此刻的作息背景（仅自然感知，无需每句主动提及）："
         # Context Items v1, not OpenAI wire messages. Replace only our own transient item.
         if kwargs.get("item_schema_version", 1) != 1:
             return {"action": "continue", "modified_kwargs": kwargs}
@@ -60,7 +70,9 @@ def inject(kwargs: dict, plugin_id: str, text: str, limit: int) -> dict:
             for item in items
             if str(item.get("meta", {}).get("item_id", "")).startswith("zeyr:")
         }
-        text = budget_hint(plugin_id, text, limit, peer_texts)
+        text = budget_hint(plugin_id, heading + " ".join(text.split()), limit + len(heading), peer_texts)
+        if len(text) <= len(heading):
+            text = ""
         index = next(
             (pos for pos, item in enumerate(items) if item.get("item_type") != "SystemMessageItem"),
             len(items),
@@ -80,13 +92,6 @@ def inject(kwargs: dict, plugin_id: str, text: str, limit: int) -> dict:
             )
         kwargs = {**kwargs, "items": items}
     else:
-        headings = {
-            "mai-day": "作息参考：",
-            "mai-profile": "档案参考：",
-            "mai-circle": "关系参考：",
-            "mai-calendar": "日历参考：",
-        }
-        heading = headings.get(plugin_id, "背景参考：")
         lines = [line for line in kwargs.get("extra_prompt", "").split("\n") if not line.startswith(heading)]
         peers = {
             f"zeyr:{name}:context": line
@@ -103,8 +108,8 @@ def inject(kwargs: dict, plugin_id: str, text: str, limit: int) -> dict:
 
 def budget_hint(plugin_id: str, text: str, limit: int, peers: dict) -> str:
     day_size = len(peers.get("zeyr:mai-day:context", ""))
-    reserve = max(0, 25 - day_size) if plugin_id != "mai-day" else 0
-    remaining = max(0, 280 - sum(map(len, peers.values())) - reserve)
+    reserve = max(0, 60 - day_size) if plugin_id != "mai-day" else 0
+    remaining = max(0, 360 - sum(map(len, peers.values())) - reserve)
     return text[: min(limit, remaining)]
 
 
@@ -247,3 +252,14 @@ async def service_send(ctx: Any, text: str, stream_id: str, **kwargs: Any) -> An
         return await ctx.send.text(text, stream_id, **kwargs)
     finally:
         await optional_api(ctx, "zeyr.mai-day.revoke_service_send", stream_id=stream_id, text=text)
+
+
+async def service_send_image(ctx: Any, image_base64: str, stream_id: str, **kwargs: Any) -> Any:
+    """Authorize a rendered service card image when mai-day sleep silence is active."""
+    await optional_api(ctx, "zeyr.mai-day.authorize_service_send", stream_id=stream_id, text="", kind="image")
+    try:
+        return await ctx.send.image(image_base64, stream_id, **kwargs)
+    finally:
+        await optional_api(
+            ctx, "zeyr.mai-day.revoke_service_send", stream_id=stream_id, text="", kind="image"
+        )

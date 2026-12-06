@@ -207,3 +207,8 @@ async def test_unsupported_item_schema_retains_sleep_filter(plugin):
     )
     assert response["modified_kwargs"]["tool_definitions"] == []
     assert response["modified_kwargs"]["items"] == []
+
+
+async def test_service_reply_generation_skips_day_context(plugin):
+    result = await plugin.replyer(request_type="plugin.replyer", extra_prompt="原始材料")
+    assert result == {"action": "continue"}

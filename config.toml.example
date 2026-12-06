@@ -26,7 +26,7 @@ active_group_recent_minutes = 120
 share_cooldown_minutes = 60
 share_lease_seconds = 120
 tick_seconds = 30
-hint_chars = 25
+hint_chars = 60
 micro_events = ["下楼拿个快递", "出去溜达透气", "摸鱼刷会手机", "去买杯喝的"]
 extras = []
 admins = []
@@ -37,9 +37,6 @@ open_title = "自由安排"
 sleepy_hint = "，有点困准备睡了"
 waking_hint = "，刚醒还有点懵"
 sleep_hint = "，已经睡了"
-low_energy_hint = "，有点犯困"
-low_energy_start = "13:00"
-low_energy_end = "15:00"
 greeting_instruction = "顺着当下状态和当前会话平时的说话风格，随口说一句自然的{kind}，别像播报也不列条目。"
 event_template = "{kind}：{detail}"
 
@@ -81,18 +78,28 @@ enabled = true
 locked = 0.35
 soft = 0.85
 open = 1.05
-low_energy = 0.75
 min_adjust = 0.1
 max_adjust = 1.5
 participant_window_minutes = 10
 normalize_circle = false
 normalization_alpha = 0.05
 
+[low_energy]
+enabled = false
+start = "13:30"
+end = "15:30"
+weight = 0.75
+hint = "，有点犯困"
+hint_max_turns = 2
+
 [daily_polish]
 enabled = false
 model_task = ""
 timeout_seconds = 30
-instruction = "根据背景人设、今日性质、历法和昨日收尾，为每个非睡眠块写一句简短的今日意图。意图是打算，不是已经发生的事实；不编造具体人物、地点或约定，不改标题、时间和刚度。只返回 JSON 对象，键为块 id，值为意图字符串。材料：{material}"
+mood_hint = ""
+min_split_minutes = 120
+min_segment_minutes = 30
+instruction = "根据完整日程骨架、公开人设、近两天的意图与故事、日历待办和近期基调，只规划非睡眠的 open 空闲块，绝不改 locked/soft 安排。意图是打算，不是既成事实；不编造具体人物或约定。返回 JSON 对象，键为块 id，值为一句意图；达到 min_split_minutes 的长空闲块也可返回 1 到 3 段数组，每段含 title、intent、minutes（合理时长，至少 min_segment_minutes）。时间由代码归一化铺满原块。材料：{material}"
 
 [story_backfill]
 enabled = false
@@ -206,8 +213,28 @@ reply_weight = -1
 
 [[presets.weekend]]
 start = "13:00"
+end = "18:00"
+title = "下午自由安排"
+flexibility = "open"
+sleeping = false
+max_shift_minutes = -1
+negotiable = true
+reply_weight = -1
+
+[[presets.weekend]]
+start = "18:00"
+end = "19:00"
+title = "晚饭"
+flexibility = "soft"
+sleeping = false
+max_shift_minutes = -1
+negotiable = true
+reply_weight = -1
+
+[[presets.weekend]]
+start = "19:00"
 end = "23:30"
-title = "自由安排"
+title = "晚上自由安排"
 flexibility = "open"
 sleeping = false
 max_shift_minutes = -1
@@ -319,8 +346,28 @@ reply_weight = -1
 
 [[presets.weekend]]
 start = "13:00"
+end = "18:00"
+title = "下午自由安排"
+flexibility = "open"
+sleeping = false
+max_shift_minutes = -1
+negotiable = true
+reply_weight = -1
+
+[[presets.weekend]]
+start = "18:00"
+end = "19:00"
+title = "晚饭"
+flexibility = "soft"
+sleeping = false
+max_shift_minutes = -1
+negotiable = true
+reply_weight = -1
+
+[[presets.weekend]]
+start = "19:00"
 end = "23:30"
-title = "自由安排"
+title = "晚上自由安排"
 flexibility = "open"
 sleeping = false
 max_shift_minutes = -1
@@ -568,8 +615,28 @@ reply_weight = -1
 
 [[presets.weekdays]]
 start = "13:00"
+end = "18:00"
+title = "下午自由安排"
+flexibility = "open"
+sleeping = false
+max_shift_minutes = -1
+negotiable = true
+reply_weight = -1
+
+[[presets.weekdays]]
+start = "18:00"
+end = "19:00"
+title = "晚饭"
+flexibility = "soft"
+sleeping = false
+max_shift_minutes = -1
+negotiable = true
+reply_weight = -1
+
+[[presets.weekdays]]
+start = "19:00"
 end = "23:30"
-title = "自由安排"
+title = "晚上自由安排"
 flexibility = "open"
 sleeping = false
 max_shift_minutes = -1
@@ -608,8 +675,28 @@ reply_weight = -1
 
 [[presets.weekend]]
 start = "13:00"
+end = "18:00"
+title = "下午自由安排"
+flexibility = "open"
+sleeping = false
+max_shift_minutes = -1
+negotiable = true
+reply_weight = -1
+
+[[presets.weekend]]
+start = "18:00"
+end = "19:00"
+title = "晚饭"
+flexibility = "soft"
+sleeping = false
+max_shift_minutes = -1
+negotiable = true
+reply_weight = -1
+
+[[presets.weekend]]
+start = "19:00"
 end = "23:30"
-title = "自由安排"
+title = "晚上自由安排"
 flexibility = "open"
 sleeping = false
 max_shift_minutes = -1

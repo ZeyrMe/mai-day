@@ -217,3 +217,95 @@ def test_v1_presets_and_volatility_migrate_before_sdk_defaults():
     assert plugin.config.volatility["fixed"].jitter_minutes == 3
     plugin.set_plugin_config(stored)
     assert plugin.config.volatility["fixed"].jitter_minutes == 3
+
+
+@pytest.mark.parametrize("preset", ["student", "worker", "night_owl", "relaxed"])
+def test_jitter_preserves_shared_boundaries_for_many_days(engine, preset):
+    engine.config.preset = preset
+    engine.config.volatility_level = "chaotic"
+    engine.config.nap.enabled = False
+    engine.config.micro_events = []
+    for offset in range(35):
+        day = date(2026, 11, 1) + timedelta(days=offset)
+        plan = engine.draft(day)
+        rows = plan["blocks"]
+        for left, right in zip(rows, rows[1:]):
+            assert left["end"] == right["start"]
+        for row in rows:
+            assert datetime.fromisoformat(row["end"]) - datetime.fromisoformat(row["start"]) >= timedelta(
+                minutes=30
+            )
+        next_plan = engine.draft(day + timedelta(days=1))
+        if (day.weekday() < 5) == ((day + timedelta(days=1)).weekday() < 5):
+            assert rows[-1]["end"] == next_plan["blocks"][0]["start"]
+
+
+def test_soft_block_wins_over_later_open_overlap(engine):
+    engine.config.preset = "custom"
+    engine.config.preset_map["custom"].weekdays = [
+        Block(start="12:00", end="14:00", title="吃饭", flexibility="soft"),
+        Block(start="13:00", end="18:00", title="空闲", flexibility="open"),
+    ]
+    assert engine.state(at("2026-11-26T13:30"))["current_block"]["title"] == "吃饭"
+
+
+def test_micro_events_only_overlay_long_open_slots(engine):
+    engine.config.volatility_level = "chaotic"
+    engine.config.volatility["chaotic"].micro_probability = 1
+    engine.config.nap.enabled = False
+    plan = engine.draft(date(2026, 11, 26))
+    by_id = {row["id"]: row for row in plan["blocks"]}
+    changes = [c for c in plan["sampled_changes"] if "duration_minutes" in c]
+    assert changes
+    for change in changes:
+        row = by_id[change["block_id"]]
+        assert row["flexibility"] == "open"
+        assert datetime.fromisoformat(row["end"]) - datetime.fromisoformat(row["start"]) >= timedelta(
+            minutes=90
+        )
+        assert change["duration_minutes"] == 20
+
+
+def test_low_energy_is_independent_of_volatility_and_supports_midnight(engine):
+    assert not engine.config.low_energy.enabled
+    engine.config.low_energy.enabled = True
+    assert engine.state(at("2026-11-26T14:00"))["low_energy"]
+    engine.config.low_energy.start, engine.config.low_energy.end = "22:00", "01:00"
+    engine.store.data["wake_until"] = at("2026-11-27T02:00").isoformat()
+    assert (
+        engine.state(at("2026-11-26T23:00"))["hint_key"] == engine.state(at("2026-11-27T00:30"))["hint_key"]
+    )
+    assert not engine.state(at("2026-11-27T02:00"))["low_energy"]
+
+
+def test_legacy_low_energy_migrates_before_defaults_and_new_values_win():
+    p = module.Plugin()
+    p.set_plugin_config(
+        {
+            "plugin": {"config_version": "0.2.0"},
+            "low_energy_start": "14:00",
+            "low_energy_end": "16:00",
+            "low_energy_hint": "旧提示",
+            "weights": {"low_energy": 0.4},
+            "low_energy": {"enabled": False, "hint": ""},
+        }
+    )
+    stored = p.get_plugin_config_data()
+    assert p.config.low_energy.start == "14:00" and p.config.low_energy.end == "16:00"
+    assert not p.config.low_energy.enabled and p.config.low_energy.hint == ""
+    assert p.config.low_energy.weight == 0.4
+    assert "low_energy_start" not in stored and "low_energy" not in stored["weights"]
+    p.set_plugin_config(stored)
+    assert p.get_plugin_config_data() == stored
+
+
+def test_replan_retains_remaining_segments_of_an_activity_already_started(engine):
+    day = date(2026, 11, 26)
+    source = "2026-11-26:5"
+    first = engine.block_row(day, Block(start="19:00", end="20:00", title="看测评"), source + ":segment:0")
+    second = engine.block_row(day, Block(start="20:00", end="21:00", title="收拾桌面"), source + ":segment:1")
+    first["source_id"] = second["source_id"] = source
+    engine.store.data["plans"][day.isoformat()] = {"blocks": [first, second], "sampled_changes": []}
+    engine.replan_future(day, at("2026-11-26T19:30"))
+    assert second["id"] not in engine.store.data["future_revisions"][day.isoformat()]["suppressed"]
+    assert engine.state(at("2026-11-26T20:30"))["current_block"]["title"] == "收拾桌面"

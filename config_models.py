@@ -167,7 +167,9 @@ def presets():
     free = blocks(
         ("08:00", "12:00", "自由安排", "open", False),
         ("12:00", "13:00", "午饭", "soft", False),
-        ("13:00", "23:30", "自由安排", "open", False),
+        ("13:00", "18:00", "下午自由安排", "open", False),
+        ("18:00", "19:00", "晚饭", "soft", False),
+        ("19:00", "23:30", "晚上自由安排", "open", False),
         ("23:30", "08:00", "睡觉", "soft", True),
     )
     worker = blocks(
@@ -221,7 +223,9 @@ class Volatility(PluginConfigBase):
         json_schema_extra={"label": "时间抖动分钟"},
     )
     energy: bool = Field(
-        default=False, description="是否开启每日低精力犯困提示。", json_schema_extra={"label": "启用精力起伏"}
+        default=False,
+        description="旧版精力波动兼容字段；低精力由独立窗口控制。",
+        json_schema_extra={"label": "旧版精力起伏", "hidden": True},
     )
     sleep_debt: bool = Field(
         default=False,
@@ -477,13 +481,6 @@ class WeightConfig(PluginConfigBase):
             "hint": "默认 1.05，空闲时可以稍微多聊几句。",
         },
     )
-    low_energy: float = Field(
-        default=0.75,
-        ge=0,
-        le=1,
-        description="有点犯困时额外乘上的打折系数。",
-        json_schema_extra={"label": "犯困附加倍率", "order": 5, "hint": "在原有倍率上再乘该系数。"},
-    )
     min_adjust: float = Field(
         default=0.1,
         ge=0,
@@ -519,8 +516,52 @@ class WeightConfig(PluginConfigBase):
     )
 
 
+class LowEnergyConfig(PluginConfigBase):
+    """独立于作息波动档位的低精力窗口。"""
+
+    __ui_label__ = "低精力窗口"
+    enabled: bool = Field(
+        default=False, description="启用独立低精力窗口。", json_schema_extra={"label": "启用低精力窗口"}
+    )
+    start: str = Field(
+        default="13:30", description="低精力开始时间 HH:MM。", json_schema_extra={"label": "低精力开始时间"}
+    )
+    end: str = Field(
+        default="15:30",
+        description="低精力结束时间 HH:MM，支持跨午夜。",
+        json_schema_extra={"label": "低精力结束时间"},
+    )
+    weight: float = Field(
+        default=0.75,
+        ge=0,
+        le=1,
+        description="低精力期间的额外频率倍率。",
+        json_schema_extra={"label": "低精力频率倍率"},
+    )
+    hint: str = Field(
+        default="，有点犯困",
+        description="低精力提示，留空则仅调整频率。",
+        json_schema_extra={"label": "低精力轻提示"},
+    )
+    hint_max_turns: int = Field(
+        default=2,
+        ge=0,
+        le=20,
+        description="单次窗口最多注入提示的轮数。",
+        json_schema_extra={"label": "单窗口提示轮数"},
+    )
+
+    @field_validator("start", "end")
+    @classmethod
+    def valid_time(cls, value):
+        time.fromisoformat(value)
+        if len(value) != 5:
+            raise ValueError("时间使用 HH:MM")
+        return value
+
+
 class DailyPolishConfig(PluginConfigBase):
-    """每天最多调用一次模型生成非睡眠块的今日意图，标题、时间与刚度保持原样。"""
+    """每天最多调用一次模型，仅为空闲块生成意图或连续的活动段。"""
 
     __ui_label__ = "每日意图"
     enabled: bool = Field(
@@ -544,13 +585,29 @@ class DailyPolishConfig(PluginConfigBase):
         description="意图生成超时",
         json_schema_extra={"label": "意图超时秒数", "hidden": True},
     )
+    mood_hint: str = Field(
+        default="", description="可选的一句话近期心情基调。", json_schema_extra={"label": "近期心情基调"}
+    )
+    min_split_minutes: int = Field(
+        default=120,
+        ge=60,
+        le=1440,
+        description="允许细分的空闲块最短分钟数。",
+        json_schema_extra={"label": "允许细分最短分钟"},
+    )
+    min_segment_minutes: int = Field(
+        default=30,
+        ge=30,
+        le=480,
+        description="每个活动段最短分钟数。",
+        json_schema_extra={"label": "活动段最短分钟"},
+    )
     instruction: str = Field(
-        default="根据背景人设、今日性质、历法和昨日收尾，为每个非睡眠块写一句简短的今日意图。意图是打算，不是已经发生的事实；不编造具体人物、地点或约定，不改标题、时间和刚度。只返回 JSON 对象，键为块 id，值为意图字符串。材料：{material}",
-        description="每日一次生成意图的提示语。",
+        default="根据完整日程骨架、公开人设、近两天的意图与故事、日历待办和近期基调，只规划非睡眠的 open 空闲块，绝不改 locked/soft 安排。意图是打算，不是既成事实；不编造具体人物或约定。返回 JSON 对象，键为块 id，值为一句意图；达到 min_split_minutes 的长空闲块也可返回 1 到 3 段数组，每段含 title、intent、minutes（合理时长，至少 min_segment_minutes）。时间由代码归一化铺满原块。材料：{material}",
+        description="每日一次规划空闲块的提示语。",
         json_schema_extra={
             "label": "意图提示模板",
-            "order": 3,
-            "hint": "保留 {material} 占位；返回 id 到意图的 JSON 对象，原活动标题保持不变。",
+            "hint": "保留 {material}；返回 id 到意图字符串或活动段数组的 JSON 对象。",
         },
     )
 
@@ -700,6 +757,7 @@ class Config(PluginConfigBase):
     nap: NapConfig = Field(default_factory=NapConfig)
     catchup: CatchupConfig = Field(default_factory=CatchupConfig)
     weights: WeightConfig = Field(default_factory=WeightConfig)
+    low_energy: LowEnergyConfig = Field(default_factory=LowEnergyConfig)
     daily_polish: DailyPolishConfig = Field(default_factory=DailyPolishConfig)
     story_backfill: StoryBackfillConfig = Field(default_factory=StoryBackfillConfig)
     private_delay_sleep: bool = Field(
@@ -875,14 +933,11 @@ class Config(PluginConfigBase):
         json_schema_extra={"label": "调度间隔秒数", "hidden": True},
     )
     hint_chars: int = Field(
-        default=25,
+        default=60,
         ge=0,
-        le=25,
-        description="塞进聊天提示的当下状态短锚点最多字数。",
-        json_schema_extra={
-            "label": "状态锚点字数",
-            "hint": "固定轻锚点上限最多 25 字，防止生活状态霸占聊天气泡。",
-        },
+        le=120,
+        description="当前活动、意图与状态背景的字数上限。",
+        json_schema_extra={"label": "状态锚点字数", "hint": "默认 60 字，最多 120 字。"},
     )
     presets: list[PresetDef] = Field(
         default_factory=presets,
@@ -903,7 +958,7 @@ class Config(PluginConfigBase):
         json_schema_extra={
             "label": "随机小插曲池",
             "placeholder": "写一句日常随手动作，如：下楼拿个快递、泡杯咖啡",
-            "hint": "只在 soft 非刚性时段按波动概率抽选替换前一小段时间。",
+            "hint": "只在未细分且至少 90 分钟的 open 空闲块中抽选小插曲。",
         },
     )
     extras: list[Extra] = Field(
@@ -963,32 +1018,6 @@ class Config(PluginConfigBase):
         description="睡眠中状态的内部简短标注。",
         json_schema_extra={"label": "睡着状态标注", "hint": "仅在被临时唤醒或强制上下文检查时体现。"},
     )
-    low_energy_hint: str = Field(
-        default="，有点犯困",
-        description="处于低精力犯困时段时附上的小状态。",
-        json_schema_extra={
-            "label": "犯困轻提示",
-            "hint": "开启精力起伏时，在下方设定的犯困时段内拼接的轻提示。",
-        },
-    )
-    low_energy_start: str = Field(
-        default="13:00",
-        description="开启精力起伏时，每天容易犯困时段的开始时间（24 小时制 HH:MM）。",
-        json_schema_extra={
-            "label": "犯困开始时间",
-            "placeholder": "13:00",
-            "hint": "填 24 小时制时间，例如 13:00；当前波动档位开启精力起伏时生效。",
-        },
-    )
-    low_energy_end: str = Field(
-        default="15:00",
-        description="开启精力起伏时，每天容易犯困时段的结束时间（24 小时制 HH:MM）。",
-        json_schema_extra={
-            "label": "犯困结束时间",
-            "placeholder": "15:00",
-            "hint": "填 24 小时制时间，例如 15:00；支持跨午夜时段。",
-        },
-    )
     greeting_instruction: str = Field(
         default="顺着当下状态和当前会话平时的说话风格，随口说一句自然的{kind}，别像播报也不列条目。",
         description="主动早安或晚安时给回复模型的风格要求。",
@@ -1003,11 +1032,31 @@ class Config(PluginConfigBase):
     @model_validator(mode="before")
     @classmethod
     def normalize_legacy(cls, values):
+        if isinstance(values, dict):
+            values = dict(values)
+            legacy = {}
+            for old, new in (
+                ("low_energy_start", "start"),
+                ("low_energy_end", "end"),
+                ("low_energy_hint", "hint"),
+            ):
+                if old in values:
+                    legacy[new] = values.pop(old)
+            if isinstance(values.get("weights"), dict) and "low_energy" in values["weights"]:
+                weights = dict(values["weights"])
+                legacy["weight"] = weights.pop("low_energy")
+                values["weights"] = weights
+            if legacy:
+                values["low_energy"] = {"enabled": True, **legacy, **values.get("low_energy", {})}
         old_polish = "把材料中日程的 title 润色成更自然生动的日常短语，绝对不要改时间、刚度和约定内容。只返回 JSON 对象，键为 id，值为新短标题。资料：{material}"
         if (
             isinstance(values, dict)
             and isinstance(polish := values.get("daily_polish"), dict)
-            and polish.get("instruction") == old_polish
+            and polish.get("instruction")
+            in (
+                old_polish,
+                "根据背景人设、今日性质、历法和昨日收尾，为每个非睡眠块写一句简短的今日意图。意图是打算，不是已经发生的事实；不编造具体人物、地点或约定，不改标题、时间和刚度。只返回 JSON 对象，键为块 id，值为意图字符串。材料：{material}",
+            )
         ):
             values = {
                 **values,

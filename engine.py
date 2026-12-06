@@ -222,39 +222,66 @@ class Engine:
                 if parse(row["start"]) < parse(other["end"]) and parse(other["start"]) < parse(row["end"]):
                     conflicts.append([row["id"], other["id"]])
         changes = []
-        for row in rows:
-            if row["flexibility"] == "locked":
+        # Keep outer endpoints fixed so independently generated neighbouring days also meet.
+        # A shared boundary moves once for both blocks; locked anchors and explicit zero stay fixed.
+        originals = {row["id"]: (parse(row["start"]), parse(row["end"])) for row in rows}
+        ordered = sorted(rows, key=lambda row: row["start"])
+        for left, right in zip(ordered, ordered[1:]):
+            boundary = parse(left["end"])
+            if boundary != parse(right["start"]) or "locked" in (left["flexibility"], right["flexibility"]):
                 continue
-            jitter = row.get("max_shift_minutes")
-            jitter = settings.jitter_minutes if jitter is None or jitter < 0 else jitter
-            delta = rng.randint(-jitter, jitter)
-            start, end = (
-                parse(row["start"]) + timedelta(minutes=delta),
-                parse(row["end"]) + timedelta(minutes=delta),
-            )
-            if row["sleeping"]:
-                hard = self.hard_bedtime(parse(row["start"]))
-                start = min(start, hard)
+
+            def shift_limit(row):
+                value = row.get("max_shift_minutes")
+                return settings.jitter_minutes if value is None or value < 0 else value
+
+            jitter = min(shift_limit(left), shift_limit(right))
+            lower = max(boundary - timedelta(minutes=jitter), parse(left["start"]) + timedelta(minutes=30))
+            upper = min(boundary + timedelta(minutes=jitter), parse(right["end"]) - timedelta(minutes=30))
+            if right["sleeping"]:
+                upper = min(upper, self.hard_bedtime(boundary))
+                lower = min(lower, upper)
+                lower = max(lower, parse(left["start"]) + timedelta(minutes=30))
+            # Calendar/extras may overlap the skeleton. Never move across their locked boundaries.
             for anchor in locked:
                 a, b = parse(anchor["start"]), parse(anchor["end"])
-                if parse(row["start"]) >= b:
-                    start = max(start, b)
-                if parse(row["end"]) <= a:
-                    end = min(end, a)
-            if end <= start:
-                start, end, delta = parse(row["start"]), parse(row["end"]), 0
-            row["start"], row["end"] = start.isoformat(), end.isoformat()
-            if delta:
-                changes.append({"block_id": row["id"], "jitter_minutes": delta})
-            if not row["sleeping"] and self.config.micro_events and rng.random() < settings.micro_probability:
+                if boundary <= a:
+                    upper = min(upper, a)
+                elif boundary >= b:
+                    lower = max(lower, b)
+                else:
+                    lower = upper = boundary
+            if lower > upper:
+                continue
+            low = int((lower - boundary).total_seconds() / 60)
+            high = int((upper - boundary).total_seconds() / 60)
+            moved = boundary + timedelta(minutes=rng.randint(low, high))
+            left["end"] = right["start"] = moved.isoformat()
+        for row in rows:
+            start, end = parse(row["start"]), parse(row["end"])
+            before_start, before_end = originals[row["id"]]
+            if (start, end) != (before_start, before_end):
+                changes.append(
+                    {
+                        "block_id": row["id"],
+                        "jitter_minutes": int((start - before_start).total_seconds() / 60),
+                        "end_jitter_minutes": int((end - before_end).total_seconds() / 60),
+                    }
+                )
+            if (
+                row["flexibility"] == "open"
+                and not row["sleeping"]
+                and row.get("source_id", row["id"]) == row["id"]
+                and end - start >= timedelta(minutes=90)
+                and self.config.micro_events
+                and rng.random() < settings.micro_probability
+            ):
                 changes.append(
                     {
                         "block_id": row["id"],
                         "original_title": row["title"],
                         "title": rng.choice(self.config.micro_events),
-                        "duration_minutes": min(
-                            self.config.micro_duration_minutes, int((end - start).total_seconds() / 60)
-                        ),
+                        "duration_minutes": self.config.micro_duration_minutes,
                     }
                 )
         nap = self.config.nap
@@ -352,6 +379,7 @@ class Engine:
                 row["flexibility"] == "locked",
                 row.get("manual", False),
                 row["sleeping"],
+                row["flexibility"] == "soft",
                 row["start"],
             ),
             reverse=True,
@@ -396,6 +424,7 @@ class Engine:
                 row["flexibility"] == "locked",
                 row.get("manual", False),
                 row["sleeping"],
+                row["flexibility"] == "soft",
                 row["start"],
             ),
             reverse=True,
@@ -416,7 +445,13 @@ class Engine:
             bool(current["sleeping"]) or (forced_sleep and current["flexibility"] != "locked")
         ) and not wake_until > now
         status = ""
-        low_energy = False
+        cfg = self.config.low_energy
+        clock = now.strftime("%H:%M")
+        in_window = (
+            cfg.start <= clock < cfg.end if cfg.start <= cfg.end else clock >= cfg.start or clock < cfg.end
+        )
+        low_energy = bool(cfg.enabled and in_window and not sleeping)
+        hint_key, hint_max_turns, hint_minutes = "", 0, 0
         if sleeping:
             status = self.config.sleep_hint
         elif self.config.good_morning_mode == "passive_hint" and now - awake_since <= timedelta(
@@ -431,19 +466,24 @@ class Engine:
                 and now < parse(row["start"]) <= now + timedelta(minutes=self.config.greeting_window_minutes)
             ]
             if impending and self.config.good_night_mode == "passive_hint":
+                night = min(impending, key=lambda row: row["start"])
                 status = self.config.sleepy_hint
-            else:
-                clock = now.strftime("%H:%M")
-                start, end = self.config.low_energy_start, self.config.low_energy_end
-                in_window = start <= clock < end if start <= end else clock >= start or clock < end
-                low_energy = self.config.volatility[self.config.volatility_level].energy and in_window
-                if low_energy:
-                    status = self.config.low_energy_hint
+                hint_key = "sleepy:" + night.get("source_id", night["id"])
+                hint_max_turns, hint_minutes = 2, 15
+            elif low_energy:
+                status = cfg.hint
+                window_day = now.date() - timedelta(days=int(cfg.start > cfg.end and clock < cfg.end))
+                hint_key = f"low_energy:{window_day}:{cfg.start}"
+                hint_max_turns = cfg.hint_max_turns
         return {
             "now": now.isoformat(),
             "calendar_date": now.date().isoformat(),
             "sleeping": sleeping,
             "low_energy": low_energy,
+            "status": status,
+            "hint_key": hint_key,
+            "hint_max_turns": hint_max_turns,
+            "hint_minutes": hint_minutes,
             "phase": "sleep" if sleeping else "awake",
             "current_block": current,
             "anchor": render(self.config.anchor_template, title=current["title"], status=status)[
@@ -695,6 +735,7 @@ class Engine:
             if parse(row["start"]) > now
             and row["flexibility"] != "locked"
             and not row["id"].startswith("todo:")
+            and row.get("source_id", row["id"]) not in started_sources
         }
         future_ids = {row["id"] for row in future}
         revisions[day.isoformat()] = {

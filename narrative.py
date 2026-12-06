@@ -75,9 +75,99 @@ class NarrativeMixin:
         ]
         return sorted(rows, key=lambda row: row["end"])[-2:]
 
-    def narrative_hint(self, state):
+    def narrative_hint(self, state, turn_id=""):
+        if self.config.hint_chars <= 0:
+            return ""
+        block = state.get("current_block")
+        if not block:
+            return state.get("anchor", "")
+        status = state.get("status", "")
+        key = state.get("hint_key")
+        if key and status:
+            now = parse(state["now"])
+            counters = self.store.data.setdefault("hint_windows", {})
+            # Keep only recent windows, including the preceding night across midnight.
+            counters = {k: v for k, v in counters.items() if now - parse(v["first_at"]) < timedelta(days=2)}
+            self.store.data["hint_windows"] = counters
+            window = counters.setdefault(key, {"first_at": now.isoformat(), "turns": []})
+            turns = window["turns"]
+            expired = state.get("hint_minutes") and now - parse(window["first_at"]) >= timedelta(
+                minutes=state["hint_minutes"]
+            )
+            seen = bool(turn_id and turn_id in turns)
+            if expired or (not seen and len(turns) >= state["hint_max_turns"]):
+                status = ""
+            elif not seen:
+                turns.append(turn_id or f"request:{len(turns)}")
+            self.store.mark_dirty()
+        intent = str(block.get("intent") or "").strip()
+        title = block["title"] + (f"（{intent}）" if intent else "")
+        current = render(self.config.anchor_template, title=title, status=status)[: self.config.hint_chars]
         stories = self.recent_stories()
-        return "。".join(filter(None, [state["anchor"], *(row["summary"] for row in stories)]))
+        return "。".join(filter(None, [current, *(row["summary"] for row in stories)]))
+
+    def polish_open_blocks(self, plan, proposals):
+        cfg = self.config.daily_polish
+        revised, planned = [], set()
+        for row in plan["blocks"]:
+            value = proposals.get(row["id"])
+            if row["sleeping"] or row["flexibility"] != "open":
+                revised.append(row)
+                continue
+            if isinstance(value, str) and value.strip():
+                revised.append({**row, "intent": value.strip()[:100]})
+                planned.add(row["id"])
+                continue
+            start, end = parse(row["start"]), parse(row["end"])
+            total = int((end - start).total_seconds() / 60)
+            minimum = cfg.min_segment_minutes
+            valid = (
+                isinstance(value, list)
+                and 1 <= len(value) <= 3
+                and (len(value) == 1 or total >= cfg.min_split_minutes)
+                and total >= (len(value) if isinstance(value, list) else 1) * minimum
+            )
+            valid = valid and all(
+                isinstance(part, dict)
+                and isinstance(part.get("title"), str)
+                and part["title"].strip()
+                and isinstance(part.get("intent"), str)
+                and part["intent"].strip()
+                and type(part.get("minutes")) is int
+                and 0 < part["minutes"] <= 1440
+                for part in value
+            )
+            if not valid:
+                revised.append(row)
+                continue
+            weights = [part["minutes"] for part in value]
+            spare = total - minimum * len(value)
+            lengths = [minimum + spare * weight // sum(weights) for weight in weights]
+            # Integer remainder stays in the final segment; every minute remains covered.
+            lengths[-1] += total - sum(lengths)
+            cursor = start
+            for index, (part, minutes) in enumerate(zip(value, lengths)):
+                finish = end if index == len(value) - 1 else cursor + timedelta(minutes=minutes)
+                revised.append(
+                    {
+                        **row,
+                        "id": row["id"] if len(value) == 1 else f"{row['id']}:segment:{index}",
+                        "source_id": row.get("source_id", row["id"]),
+                        "title": part["title"].strip()[:60],
+                        "intent": part["intent"].strip()[:100],
+                        "start": cursor.isoformat(),
+                        "end": finish.isoformat(),
+                    }
+                )
+                cursor = finish
+            planned.add(row["id"])
+        plan["blocks"] = revised
+        # Once an open block has a deliberate activity, a random micro event must not override it.
+        plan["sampled_changes"] = [
+            change
+            for change in plan.get("sampled_changes", [])
+            if not (change["block_id"] in planned and "duration_minutes" in change)
+        ]
 
     async def generate_block_story(self, block):
         key = block["id"]

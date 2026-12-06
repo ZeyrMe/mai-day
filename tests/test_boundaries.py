@@ -81,7 +81,7 @@ def test_injection_replaces_own_transient_item_without_mutating_input():
     first = inject(original, "day", "现在休息", 25)["modified_kwargs"]
     second = inject(first, "day", "现在上课", 25)["modified_kwargs"]
     assert len(second["items"]) == 1
-    assert second["items"][0]["parts"][0]["text"] == "现在上课"
+    assert second["items"][0]["parts"][0]["text"] == "背景参考：现在上课"
     assert original["items"] == []
 
 
