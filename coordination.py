@@ -7,7 +7,7 @@ from datetime import timedelta
 
 from .engine import parse
 from .frequency_lease import FrequencyLease, yield_peer
-from .runtime import identity, optional_api, render
+from .runtime import confirmed_api, identity, optional_api, render
 
 
 class Coordination:
@@ -177,7 +177,7 @@ class Coordination:
                     else:
                         raise ValueError("历史读取失败")
                     fetched_count = len(rows)
-                    filtered = await optional_api(p.ctx, "zeyr.mai-circle.filter_humans", messages=rows)
+                    filtered = await confirmed_api(p.ctx, "zeyr.mai-circle.filter_humans", messages=rows)
                     if filtered:
                         rows = filtered["messages"]
                     valid = [

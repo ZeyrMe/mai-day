@@ -183,6 +183,41 @@ def test_continuous_awake_limit_can_recover(engine):
     assert not engine.transition(at("2026-11-27T12:00"))[0]["sleeping"]
 
 
+def test_completed_main_sleep_resets_awake_window_when_wake_tick_was_missed(engine):
+    engine.config.preset = "custom"
+    engine.config.nap.enabled = False
+    engine.config.preset_map["custom"].weekdays = [
+        Block(start="07:00", end="23:00", title="自由", flexibility="open"),
+        Block(start="23:00", end="07:00", title="睡觉", flexibility="soft", sleeping=True),
+    ]
+    engine.config.preset_map["custom"].weekend = engine.config.preset_map["custom"].weekdays
+    engine.store.data["awake_since"] = at("2026-11-26T07:00").isoformat()
+    state = engine.state(at("2026-11-27T08:00"))
+    assert not state["sleeping"]
+    assert state["awake_since"] == at("2026-11-27T07:00").isoformat()
+    engine.transition(at("2026-11-27T08:00"))
+    assert engine.store.data["awake_since"] == at("2026-11-27T07:00").isoformat()
+    assert not engine.store.data.get("forced_rest")
+
+
+def test_completed_sleep_clears_overlapping_forced_rest(engine):
+    engine.config.preset = "custom"
+    engine.config.nap.enabled = False
+    engine.config.preset_map["custom"].weekdays = [
+        Block(start="07:00", end="23:00", title="自由", flexibility="open"),
+        Block(start="23:00", end="07:00", title="睡觉", flexibility="soft", sleeping=True),
+    ]
+    engine.config.preset_map["custom"].weekend = engine.config.preset_map["custom"].weekdays
+    engine.store.data["awake_since"] = at("2026-11-26T07:00").isoformat()
+    engine.store.data["forced_rest"] = {
+        "start": at("2026-11-27T07:00").isoformat(),
+        "end": at("2026-11-27T15:00").isoformat(),
+    }
+    state = engine.state(at("2026-11-27T08:00"))
+    assert not state["sleeping"]
+    assert state["forced_rest"] is None
+
+
 def test_corrupt_state_is_not_silently_erased(tmp_path):
     path = tmp_path / "life.json"
     path.write_text("corrupt")

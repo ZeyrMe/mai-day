@@ -5,6 +5,7 @@ import contextlib
 import hashlib
 import html
 import json
+import uuid
 from datetime import date, timedelta
 
 from maibot_sdk import API, Command, HookHandler, MaiBotPlugin, Tool
@@ -16,7 +17,27 @@ from .coordination import Coordination
 from .ecosystem import ChatIdentity, EcosystemMixin
 from .engine import Engine, initial_state, parse
 from .narrative import NarrativeMixin, parse_json_object
-from .runtime import StateFile, identity, inject, optional_api, render, result, send_receipt, send_succeeded
+from .runtime import (
+    StateFile,
+    confirmed_api,
+    identity,
+    inject,
+    optional_api,
+    render,
+    result,
+    send_receipt,
+    send_succeeded,
+)
+
+SERVICE_OUTPUT_PLUGINS = {
+    "zeyr.deep-extract",
+    "zeyr.mai-insights",
+    "zeyr.mai-calendar",
+    "zeyr.mai-circle",
+    "zeyr.mai-day",
+    "zeyr.mai-profile",
+    "zeyr.better-search",
+}
 
 
 class Plugin(NarrativeMixin, EcosystemMixin, MaiBotPlugin):
@@ -276,6 +297,9 @@ class Plugin(NarrativeMixin, EcosystemMixin, MaiBotPlugin):
                     if not self.story_task or self.story_task.done():
                         self.story_task = asyncio.create_task(self.backfill_stories(), name="mai-day-stories")
                     self.engine.prune_history(self.engine.now())
+                    # Restoring the chat frequency must not wait behind slow
+                    # catch-up/model work when a sleep has already ended.
+                    await self.sync_frequency()
                     if previous:
                         await self.coordination.catchup(state["sleeping"], previous)
                         await self.greet(state, previous)
@@ -345,7 +369,13 @@ class Plugin(NarrativeMixin, EcosystemMixin, MaiBotPlugin):
         )
         if group:
             await self.check_observation(platform, group)
-        bot = await optional_api(self.ctx, "zeyr.mai-circle.is_bot", platform=platform, user_id=uid)
+        try:
+            bot = await confirmed_api(self.ctx, "zeyr.mai-circle.is_bot", platform=platform, user_id=uid)
+        except (RuntimeError, TimeoutError):
+            # Keep receiving the message, but never count an unknown lookup as
+            # confirmed human activity or use it to defer sleep.
+            await self.coordination.silence_stream(stream)
+            return {"action": "continue"}
         if not message.get("is_bot") and not (bot and bot.get("value")):
             route["human_at"] = now.isoformat()
             self.coordination.participant(stream, uid, now)
@@ -357,6 +387,15 @@ class Plugin(NarrativeMixin, EcosystemMixin, MaiBotPlugin):
             ):
                 if group or self.config.private_delay_sleep:
                     self.engine.defer_sleep(now, self.config.private_delay_multiplier if not group else 1)
+        else:
+            updated = dict(message)
+            info = {**updated.get("message_info", {})}
+            info["additional_config"] = {
+                **(info.get("additional_config") or {}),
+                "circle_is_bot": True,
+                "circle_reply_weight": (info.get("additional_config") or {}).get("circle_reply_weight", 0.5),
+            }
+            return {"action": "continue", "modified_kwargs": {**kwargs, "message": updated}}
         self.state_dirty = True
         if group:
             await self.coordination.silence_stream(stream)
@@ -447,6 +486,20 @@ class Plugin(NarrativeMixin, EcosystemMixin, MaiBotPlugin):
         if not await self.in_scope(stream_id=stream):
             return {"action": "continue"}
         text = str(message.get("processed_plain_text") or "")
+        output = (message.get("message_info") or {}).get("additional_config") or {}
+        if output.get("service_output"):
+            grant = self.service_grants.get((stream, str(output.get("service_grant_id") or "")))
+            if (
+                output.get("source_plugin") in SERVICE_OUTPUT_PLUGINS
+                and grant
+                and grant["expires_at"] > self.engine.now()
+                and (grant["purpose"] != "text" or grant["text"] == text)
+            ):
+                self.service_grants.pop((stream, str(output["service_grant_id"])), None)
+                message.setdefault("message_info", {}).setdefault("additional_config", {})[
+                    "service_purpose"
+                ] = grant["purpose"]
+                return {"action": "continue", "modified_kwargs": {**kwargs, "message": message}}
         grant = self.send_grants.get((stream, self.text_key(text)))
         granted = grant and parse(grant["expires_at"]) > self.engine.now()
         if granted:
@@ -455,11 +508,6 @@ class Plugin(NarrativeMixin, EcosystemMixin, MaiBotPlugin):
             info = message.setdefault("message_info", {})
             info.setdefault("additional_config", {})["zeyr_day_lease"] = grant["id"]
             return {"action": "continue", "modified_kwargs": {**kwargs, "message": message}}
-        expires = self.service_grants.pop((stream, self.text_key(text)), None)
-        if not expires and (not text.strip() or text.strip() == "[图片]"):
-            expires = self.service_grants.pop((stream, "__image__"), None)
-        if expires and expires > self.engine.now():
-            return {"action": "continue"}
         if self.config.sleep_silence and self.engine.state()["sleeping"]:
             return {"action": "abort", "custom_result": {"reason": "sleep"}}
         return {"action": "continue"}
@@ -467,6 +515,8 @@ class Plugin(NarrativeMixin, EcosystemMixin, MaiBotPlugin):
     @HookHandler("send_service.after_send")
     async def after_send(self, message=None, sent=False, **kwargs):
         if self.config.enabled and sent and message:
+            if ((message.get("message_info") or {}).get("additional_config") or {}).get("service_output"):
+                return {"action": "continue"}
             _, _, _, stream = identity(message)
             self.last_bot[stream] = self.engine.now()
         return {"action": "continue"}
@@ -651,15 +701,24 @@ class Plugin(NarrativeMixin, EcosystemMixin, MaiBotPlugin):
         if not stream_id or (not is_image and (not text.strip() or len(text) > 10000)):
             return result(error="需要会话和 1–10000 字的服务消息")
         now = self.engine.now()
-        self.service_grants = {key: expiry for key, expiry in self.service_grants.items() if expiry > now}
-        grant_key = (stream_id, "__image__" if is_image else self.text_key(text))
-        self.service_grants[grant_key] = now + timedelta(seconds=self.config.service_grant_seconds)
-        return result({"value": True})
+        self.service_grants = {
+            key: grant for key, grant in self.service_grants.items() if grant["expires_at"] > now
+        }
+        grant_id = uuid.uuid4().hex
+        self.service_grants[(stream_id, grant_id)] = {
+            "expires_at": now + timedelta(seconds=self.config.service_grant_seconds),
+            "purpose": "image" if is_image else "text",
+            "text": text,
+        }
+        return result({"value": True, "grant_id": grant_id})
 
     @API("revoke_service_send", public=True, version="1")
-    async def api_revoke_service_send(self, stream_id: str, text: str = "", kind: str = "text", **kwargs):
-        grant_key = (stream_id, "__image__" if kind == "image" else self.text_key(text))
-        self.service_grants.pop(grant_key, None)
+    async def api_revoke_service_send(
+        self, stream_id: str, text: str = "", kind: str = "text", grant_id: str = "", **kwargs
+    ):
+        grant_id = str(grant_id or kwargs.get("grant_id") or "")
+        if grant_id:
+            self.service_grants.pop((stream_id, grant_id), None)
         return result({"value": True})
 
     @API("check_availability", public=True, version="1")
@@ -955,7 +1014,7 @@ class Plugin(NarrativeMixin, EcosystemMixin, MaiBotPlugin):
         now = self.engine.now()
         duration = self.config.wake_minutes if minutes is None else max(5, min(240, int(minutes)))
         until = now + timedelta(minutes=duration)
-        self.store.data.update(wake_until=until.isoformat(), awake_since=now.isoformat())
+        self.store.data["wake_until"] = until.isoformat()
         self.engine.event("admin_wake", f"保持清醒到 {until.strftime('%H:%M')}", now)
         await self.sync_frequency()
         await self.store.commit()

@@ -142,19 +142,25 @@ async def test_service_authorization_is_exact_one_use_and_observation_still_wins
     from test_mai_day.config_models import Target
 
     plugin.engine.state = lambda *args: {"sleeping": True, "phase": "sleep"}
-    await plugin.api_service_send("s", "到期提醒")
-    assert (await plugin.before_send(message={"session_id": "other", "processed_plain_text": "到期提醒"}))[
-        "action"
-    ] == "abort"
-    assert (await plugin.before_send(message={"session_id": "s", "processed_plain_text": "别的内容"}))[
-        "action"
-    ] == "abort"
-    assert (await plugin.before_send(message={"session_id": "s", "processed_plain_text": "到期提醒"}))[
-        "action"
-    ] == "continue"
-    assert (await plugin.before_send(message={"session_id": "s", "processed_plain_text": "到期提醒"}))[
-        "action"
-    ] == "abort"
+    grant_id = (await plugin.api_service_send("s", "到期提醒"))["data"]["grant_id"]
+
+    def output(stream, text):
+        return {
+            "session_id": stream,
+            "processed_plain_text": text,
+            "message_info": {
+                "additional_config": {
+                    "source_plugin": "zeyr.mai-calendar",
+                    "service_output": True,
+                    "service_grant_id": grant_id,
+                }
+            },
+        }
+
+    assert (await plugin.before_send(message=output("other", "到期提醒")))["action"] == "abort"
+    assert (await plugin.before_send(message=output("s", "别的内容")))["action"] == "abort"
+    assert (await plugin.before_send(message=output("s", "到期提醒")))["action"] == "continue"
+    assert (await plugin.before_send(message=output("s", "到期提醒")))["action"] == "abort"
     plugin.config.passive_observation_groups = [Target(group_id="observe")]
     await plugin.api_service_send("s", "到期提醒")
     assert (
@@ -171,14 +177,40 @@ async def test_service_authorization_is_exact_one_use_and_observation_still_wins
 
 async def test_service_authorization_expires_and_can_be_revoked(plugin):
     plugin.engine.state = lambda *args: {"sleeping": True, "phase": "sleep"}
-    await plugin.api_service_send("s", "响应")
-    plugin.service_grants[("s", plugin.text_key("响应"))] = plugin.engine.now() - timedelta(seconds=1)
+    grant = await plugin.api_service_send("s", "响应", source_plugin="zeyr.mai-calendar")
+    grant_id = grant["data"]["grant_id"]
+    plugin.service_grants[("s", grant_id)]["expires_at"] = plugin.engine.now() - timedelta(seconds=1)
     assert (await plugin.before_send(message={"session_id": "s", "processed_plain_text": "响应"}))[
         "action"
     ] == "abort"
-    await plugin.api_service_send("s", "响应")
-    await plugin.api_revoke_service_send("s", "响应")
+    grant = await plugin.api_service_send("s", "响应", source_plugin="zeyr.mai-calendar")
+    await plugin.api_revoke_service_send("s", "响应", grant_id=grant["data"]["grant_id"])
     assert not plugin.service_grants
+
+
+async def test_parallel_image_grants_are_independent_and_skip_role_activity(plugin):
+    plugin.engine.state = lambda *args: {"sleeping": True, "phase": "sleep"}
+    first = await plugin.api_service_send("s", kind="image", source_plugin="zeyr.mai-insights")
+    second = await plugin.api_service_send("s", kind="image", source_plugin="zeyr.mai-insights")
+
+    def output(grant_id):
+        return {
+            "session_id": "s",
+            "processed_plain_text": "[图片]",
+            "message_info": {
+                "additional_config": {
+                    "service_output": True,
+                    "source_plugin": "zeyr.mai-insights",
+                    "service_grant_id": grant_id,
+                }
+            },
+        }
+
+    for receipt in (first, second):
+        message = output(receipt["data"]["grant_id"])
+        assert (await plugin.before_send(message=message))["action"] == "continue"
+        await plugin.after_send(message=message, sent=True)
+    assert not plugin.last_bot
 
 
 async def test_receiving_messages_batches_route_persistence(plugin, monkeypatch):

@@ -455,16 +455,35 @@ class Engine:
             if active
             else {"id": "open", "title": self.config.open_title, "flexibility": "open", "sleeping": False}
         )
+        # Reconcile completed main sleeps before checking the awake limit. This is
+        # deliberately derived in read-only queries too: a missed tick/restart
+        # must not turn last night's sleep into another day of continuous wake.
         awake_since = parse(self.store.data.get("awake_since") or now.isoformat())
-        forced_sleep = (
-            self.config.max_awake_hours * 3600
-            <= (now - awake_since).total_seconds()
-            < (self.config.max_awake_hours + self.config.forced_rest_hours) * 3600
-        )
+        completed_sleep = None
+        for row in rows:
+            if row["sleeping"] and not row.get("source_id", row["id"]).endswith(":nap"):
+                end = parse(row["end"])
+                if awake_since < end <= now:
+                    awake_since, completed_sleep = end, row
+        forced_rest = self.store.data.get("forced_rest") or {}
+        if forced_rest and parse(forced_rest["end"]) <= now:
+            awake_since = max(awake_since, parse(forced_rest["end"]))
+        forced_sleep = bool(forced_rest and parse(forced_rest["end"]) > now)
+        if completed_sleep and forced_sleep:
+            rested = now - parse(completed_sleep["start"])
+            if rested >= timedelta(hours=self.config.forced_rest_hours):
+                forced_sleep = False
+                forced_rest = None
+        planned_sleep = bool(current["sleeping"])
+        if not forced_sleep and not current["sleeping"] and current["flexibility"] != "locked":
+            forced_sleep = now - awake_since >= timedelta(hours=self.config.max_awake_hours)
+            if forced_sleep:
+                forced_rest = {
+                    "start": now.isoformat(),
+                    "end": (now + timedelta(hours=self.config.forced_rest_hours)).isoformat(),
+                }
         wake_until = parse(self.store.data.get("wake_until") or now.isoformat())
-        sleeping = (
-            bool(current["sleeping"]) or (forced_sleep and current["flexibility"] != "locked")
-        ) and not wake_until > now
+        sleeping = (planned_sleep or forced_sleep) and not wake_until > now
         status = ""
         cfg = self.config.low_energy
         clock = now.strftime("%H:%M")
@@ -500,6 +519,10 @@ class Engine:
             "now": now.isoformat(),
             "calendar_date": now.date().isoformat(),
             "sleeping": sleeping,
+            "sleep_reason": "planned" if current["sleeping"] else "forced" if sleeping else "",
+            "awake_since": awake_since.isoformat(),
+            "completed_sleep": completed_sleep,
+            "forced_rest": forced_rest if forced_sleep else None,
             "low_energy": low_energy,
             "status": status,
             "hint_key": hint_key,
@@ -525,21 +548,22 @@ class Engine:
         previous = self.store.data.get("last_state")
         if not self.config.enabled:
             return state, previous
-        awake_since = parse(self.store.data.get("awake_since") or now.isoformat())
-        if not self.store.data.get("awake_since") or (
-            not state["sleeping"]
-            and now - awake_since
-            >= timedelta(hours=self.config.max_awake_hours + self.config.forced_rest_hours)
-        ):
-            self.store.data["awake_since"] = now.isoformat()
+        self.store.data["awake_since"] = state["awake_since"]
+        self.store.data["forced_rest"] = state["forced_rest"]
         if previous and previous["sleeping"] and not state["sleeping"]:
-            self.store.data["awake_since"] = now.isoformat()
+            completed = state.get("completed_sleep") or {}
+            # A temporary override is not a completed rest and must not erase
+            # the wake limit or create a fictitious full night's recovery.
+            if parse(self.store.data.get("wake_until") or now.isoformat()) <= now:
+                self.store.data["awake_since"] = state["awake_since"]
             state = self.state(now)
             if str(previous.get("block_id", "")).endswith(":nap"):
                 self.store.data["sleep_debt_minutes"] = max(
                     0, self.store.data["sleep_debt_minutes"] - self.config.nap.duration_minutes
                 )
-            overlay = self.store.data["overlays"].get(previous.get("block_id"), {})
+            overlay = self.store.data["overlays"].get(
+                completed.get("source_id", completed.get("id", "")) or previous.get("block_id"), {}
+            )
             compensation = overlay.get("compensation_minutes", 0)
             if compensation and not overlay.get("compensated"):
                 self.store.data["sleep_debt_minutes"] = max(

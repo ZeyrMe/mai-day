@@ -236,6 +236,23 @@ async def optional_api(ctx: Any, full_name: str, **kwargs: Any) -> Any:
         return None
 
 
+async def confirmed_api(ctx: Any, full_name: str, **kwargs: Any) -> Any:
+    """Absent optional peer returns None; an installed but failed peer is retryable."""
+    if not hasattr(ctx, "api"):
+        return None
+    async with asyncio.timeout(1.2):
+        if not await ctx.api.get(full_name, version="1"):
+            return None
+        payload = await ctx.api.call(full_name, version="1", **kwargs)
+    while isinstance(payload, dict) and "result" in payload and "schema_version" not in payload:
+        if not payload.get("success"):
+            raise RuntimeError("Peer transport failed: " + full_name)
+        payload = payload["result"]
+    if not isinstance(payload, dict) or not payload.get("success"):
+        raise RuntimeError("Peer operation failed: " + full_name)
+    return payload.get("data")
+
+
 def send_succeeded(response: Any) -> bool:
     """SDK text() returns bool or SendResult, which has no success field."""
     return response is True or (isinstance(response, dict) and response.get("sent") is True)
@@ -245,21 +262,30 @@ def send_receipt(response: Any, fallback: str) -> str:
     return str(response.get("message_id") or fallback) if isinstance(response, dict) else fallback
 
 
-async def service_send(ctx: Any, text: str, stream_id: str, **kwargs: Any) -> Any:
-    """Authorize only this exact service output; day remains an optional dependency."""
-    await optional_api(ctx, "zeyr.mai-day.authorize_service_send", stream_id=stream_id, text=text)
+async def service_output(ctx: Any, operation: Any, *args: Any, kind="text", **kwargs: Any) -> Any:
+    """Authorize one mechanical send without turning it into role activity."""
+    stream = str(args[-1])
+    text = str(args[0]) if kind == "text" else ""
+    grant = await optional_api(
+        ctx, "zeyr.mai-day.authorize_service_send", stream_id=stream, text=text, kind=kind
+    )
+    grant_id = str((grant or {}).get("grant_id") or "")
     try:
-        return await ctx.send.text(text, stream_id, **kwargs)
+        return await operation(*args, service_output=True, service_grant_id=grant_id, **kwargs)
     finally:
-        await optional_api(ctx, "zeyr.mai-day.revoke_service_send", stream_id=stream_id, text=text)
+        await optional_api(
+            ctx,
+            "zeyr.mai-day.revoke_service_send",
+            stream_id=stream,
+            text=text,
+            kind=kind,
+            grant_id=grant_id,
+        )
+
+
+async def service_send(ctx: Any, text: str, stream_id: str, **kwargs: Any) -> Any:
+    return await service_output(ctx, ctx.send.text, text, stream_id, **kwargs)
 
 
 async def service_send_image(ctx: Any, image_base64: str, stream_id: str, **kwargs: Any) -> Any:
-    """Authorize a rendered service card image when mai-day sleep silence is active."""
-    await optional_api(ctx, "zeyr.mai-day.authorize_service_send", stream_id=stream_id, text="", kind="image")
-    try:
-        return await ctx.send.image(image_base64, stream_id, **kwargs)
-    finally:
-        await optional_api(
-            ctx, "zeyr.mai-day.revoke_service_send", stream_id=stream_id, text="", kind="image"
-        )
+    return await service_output(ctx, ctx.send.image, image_base64, stream_id, kind="image", **kwargs)
