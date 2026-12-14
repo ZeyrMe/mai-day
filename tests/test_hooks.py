@@ -145,6 +145,48 @@ async def test_share_authorization_rechecks_sleep_at_actual_send(plugin):
     assert response["action"] == "abort"
 
 
+@pytest.mark.parametrize("sent", [True, False])
+async def test_settling_share_revokes_all_its_texts_and_keeps_other_grants(plugin, sent):
+    plugin.engine.free = lambda *args, **kwargs: (True, "open")
+    lease = plugin.engine.reserve("stream")["lease"]
+    other = plugin.engine.reserve("another")["lease"]
+    for text in ("草稿", "定稿"):
+        assert (await plugin.api_authorize(lease["id"], text))["data"]["value"]
+    assert (await plugin.api_authorize(other["id"], "定稿"))["data"]["value"]
+    assert not (await plugin.api_settle(lease["id"], True))["success"]
+    assert len(plugin.send_grants) == 3
+    for _ in range(2):
+        assert (await plugin.api_settle(lease["id"], sent, "receipt"))["success"]
+        assert plugin.send_grants == {("another", plugin.text_key("定稿")): other}
+    plugin.engine.state = lambda: {"sleeping": True}
+    reply = await plugin.before_send(message={"session_id": "stream", "processed_plain_text": "定稿"})
+    assert reply["action"] == "abort"
+
+
+async def test_grant_cleanup_expires_pending_text_but_allows_late_receipt(plugin):
+    plugin.engine.free = lambda *args, **kwargs: (True, "open")
+    lease = plugin.engine.reserve("stream")["lease"]
+    await plugin.api_authorize(lease["id"], "草稿")
+    assert plugin.send_grants
+    lease["expires_at"] = plugin.engine.now().isoformat()
+    plugin.prune_send_grants()
+    assert not plugin.send_grants
+    assert (await plugin.api_settle(lease["id"], True, "receipt"))["success"]
+
+
+async def test_settlement_during_scope_check_cannot_restore_old_grant(plugin):
+    plugin.engine.free = lambda *args, **kwargs: (True, "open")
+    lease = plugin.engine.reserve("stream")["lease"]
+
+    async def settle_while_checking(**kwargs):
+        assert (await plugin.api_settle(lease["id"], False))["success"]
+        return True
+
+    plugin.in_scope = settle_while_checking
+    assert not (await plugin.api_authorize(lease["id"], "草稿"))["success"]
+    assert not plugin.send_grants
+
+
 @pytest.mark.parametrize("anchor,limit", [("", 25), ("休息", 0)])
 async def test_empty_hint_retains_sleep_tool_filter(plugin, anchor, limit):
     plugin.engine.state = lambda *args: {"sleeping": True, "phase": "sleep", "anchor": anchor}

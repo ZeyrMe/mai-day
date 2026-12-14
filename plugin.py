@@ -356,6 +356,7 @@ class Plugin(NarrativeMixin, EcosystemMixin, MaiBotPlugin):
                     if not self.story_task or self.story_task.done():
                         self.story_task = asyncio.create_task(self.backfill_stories(), name="mai-day-stories")
                     self.engine.prune_history(self.engine.now())
+                    self.prune_send_grants()
                     if previous and state["sleeping"] != previous["sleeping"]:
                         await self.stop_background(("catchup", "greeting", "frequency"))
                     await self.coordination.catchup(state["sleeping"], previous, process=False)
@@ -563,6 +564,15 @@ class Plugin(NarrativeMixin, EcosystemMixin, MaiBotPlugin):
     @staticmethod
     def text_key(text):
         return hashlib.sha256(text.encode()).hexdigest()
+
+    def prune_send_grants(self):
+        now = self.engine.now()
+        self.send_grants = {
+            key: grant
+            for key, grant in self.send_grants.items()
+            if parse(grant["expires_at"]) > now
+            and (grant.get("purpose") != "share" or grant["id"] in self.store.data["leases"])
+        }
 
     @HookHandler("send_service.before_send", order=HookOrder.LATE)
     async def before_send(self, message=None, **kwargs):
@@ -1065,6 +1075,8 @@ class Plugin(NarrativeMixin, EcosystemMixin, MaiBotPlugin):
             stream_id=lease["stream_id"]
         ):
             return result({"value": False, "reason": "outside_scope"})
+        if lease_id not in self.store.data["leases"] or parse(lease["expires_at"]) <= self.engine.now():
+            return result(error="发送租约不存在或已过期")
         allowed, reason = self.engine.free(lease["stream_id"], ignore_lease=True)
         if not allowed:
             return result({"value": False, "reason": reason})
@@ -1074,7 +1086,9 @@ class Plugin(NarrativeMixin, EcosystemMixin, MaiBotPlugin):
     @API("settle_share", public=True, version="1")
     async def api_settle(self, lease_id: str, sent: bool, receipt_id: str = "", **kwargs):
         try:
-            return result(self.engine.settle(lease_id, sent, receipt_id))
+            settlement = self.engine.settle(lease_id, sent, receipt_id)
+            self.prune_send_grants()
+            return result(settlement)
         except ValueError as exc:
             return result(error=str(exc))
 
