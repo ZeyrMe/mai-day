@@ -1,6 +1,7 @@
+import asyncio
 from datetime import timedelta
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 from conftest import module
@@ -24,6 +25,20 @@ def plugin(tmp_path):
 async def test_sleep_does_not_abort_incoming_messages(plugin):
     plugin.engine.state = lambda *args: {"sleeping": True}
     assert await plugin.observe_message(message={"message_id": "m"}) == {"action": "continue"}
+
+
+@pytest.mark.parametrize("fail_first", [False, True])
+async def test_external_event_is_durable_on_success_even_after_retry(plugin, monkeypatch, fail_first):
+    if fail_first:
+        with monkeypatch.context() as patch:
+            patch.setattr(plugin.store, "_write", Mock(side_effect=OSError("disk full")))
+            with pytest.raises(OSError, match="disk full"):
+                await plugin.api_event("已分享", "insights", "receipt-1")
+        assert plugin.store.dirty
+    answer = await plugin.api_event("已分享", "insights", "receipt-1")
+    assert answer["success"] and not plugin.store.dirty
+    snapshot = module.StateFile(plugin.store.path, initial_state())
+    assert snapshot.data["events"] == [answer["data"]]
 
 
 async def test_sleep_blocks_all_outgoing_and_filters_reply_tool(plugin):
@@ -190,10 +205,12 @@ async def test_service_authorization_expires_and_can_be_revoked(plugin):
 
 async def test_parallel_image_grants_are_independent_and_skip_role_activity(plugin):
     plugin.engine.state = lambda *args: {"sleeping": True, "phase": "sleep"}
-    first = await plugin.api_service_send("s", kind="image", source_plugin="zeyr.mai-insights")
-    second = await plugin.api_service_send("s", kind="image", source_plugin="zeyr.mai-insights")
+    assert not (await plugin.api_service_send("s", kind="image"))["success"]
+    assert not (await plugin.api_service_send("s", kind="image", image_sha256="123"))["success"]
+    first = await plugin.api_service_send("s", kind="image", image_sha256="a" * 64)
+    second = await plugin.api_service_send("s", kind="image", image_sha256="b" * 64)
 
-    def output(grant_id):
+    def output(grant_id, digest):
         return {
             "session_id": "s",
             "processed_plain_text": "[图片]",
@@ -202,20 +219,38 @@ async def test_parallel_image_grants_are_independent_and_skip_role_activity(plug
                     "service_output": True,
                     "source_plugin": "zeyr.mai-insights",
                     "service_grant_id": grant_id,
+                    "service_image_sha256": digest,
                 }
             },
         }
 
-    for receipt in (first, second):
-        message = output(receipt["data"]["grant_id"])
+    for receipt, digest in ((first, "a" * 64), (second, "b" * 64)):
+        grant_id = receipt["data"]["grant_id"]
+        for wrong in ("", "c" * 64):
+            assert (await plugin.before_send(message=output(grant_id, wrong)))["action"] == "abort"
+        message = output(grant_id, digest)
         assert (await plugin.before_send(message=message))["action"] == "continue"
         await plugin.after_send(message=message, sent=True)
     assert not plugin.last_bot
 
 
-async def test_receiving_messages_batches_route_persistence(plugin, monkeypatch):
-    from unittest.mock import Mock
+async def test_planner_filters_tools_even_when_silence_is_blocked(plugin):
+    plugin.engine.state = lambda *args: {"sleeping": True, "phase": "sleep", "anchor": "休息"}
 
+    async def blocked(stream):
+        await asyncio.Event().wait()
+
+    plugin.coordination.silence_stream = AsyncMock(side_effect=blocked)
+    async with asyncio.timeout(3):
+        response = await plugin.planner(
+            stream_id="s", items=[], tool_definitions=[{"function": {"name": "send_poke"}}]
+        )
+    plugin.coordination.silence_stream.assert_awaited_once_with("s")
+    assert response["action"] == "continue"
+    assert response["modified_kwargs"]["tool_definitions"] == []
+
+
+async def test_receiving_messages_batches_route_persistence(plugin, monkeypatch):
     save = Mock(wraps=plugin.store._write)
     monkeypatch.setattr(plugin.store, "_write", save)
     message = {"platform": "qq", "session_id": "s", "message_info": {"user_info": {"user_id": "u"}}}

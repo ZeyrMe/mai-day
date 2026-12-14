@@ -58,6 +58,10 @@ class Engine:
     def __init__(self, config: Config, store: StateFile):
         self.config, self.store = config, store
         self.zone = ZoneInfo(config.timezone)
+        self.invalidate_schedule()
+
+    def invalidate_schedule(self):
+        self._schedule_cache = None
 
     def runtime_overrides(self) -> dict:
         raw = self.store.data.get("runtime_overrides")
@@ -143,6 +147,25 @@ class Engine:
         for key in ("plans", "future_revisions", "greetings"):
             if key in data:
                 data[key] = {stamp: row for stamp, row in data[key].items() if stamp[:10] >= day_cutoff}
+        for key in ("catchup_done", "catchup_retries"):
+            data[key] = {
+                identifier: row
+                for identifier, row in data.get(key, {}).items()
+                if (row.get("at") and parse(row["at"]) >= cutoff)
+                or (
+                    data.get("catchup_pending")
+                    and identifier.endswith(":" + data.get("sleep_started_at", ""))
+                )
+            }
+        data["shared_at"] = {key: stamp for key, stamp in data["shared_at"].items() if parse(stamp) >= cutoff}
+        for route in data["routes"].values():
+            route.setdefault("seen_at", route.get("human_at") or now.isoformat())
+        recent = sorted(data["routes"].items(), key=lambda item: parse(item[1]["seen_at"]), reverse=True)
+        data["routes"] = {
+            stream: route
+            for stream, route in recent[: self.config.scope.max_tracked_streams]
+            if parse(route["seen_at"]) >= cutoff
+        }
         live_blocks = {row["id"] for row in data["manual"]}
         for key in ("plans", "future_revisions"):
             live_blocks.update(row["id"] for plan in data.get(key, {}).values() for row in plan["blocks"])
@@ -167,6 +190,7 @@ class Engine:
             if parse(row.setdefault("at", now.isoformat())) < cutoff:
                 del data["settlements"][key]
         data["history_pruned_on"] = day.isoformat()
+        self.invalidate_schedule()
         self.store.mark_dirty()
 
     def block_row(self, day, block, key):
@@ -193,6 +217,7 @@ class Engine:
             return data["plans"][key]
         plan = self.draft(day, context, todos)
         data["plans"][key] = plan
+        self.invalidate_schedule()
         self.store.save()
         return plan
 
@@ -338,7 +363,7 @@ class Engine:
             "calendar": context or {},
         }
 
-    def _schedule_blocks(self, now, until=None, contexts=None):
+    def _schedule_blocks(self, now, until=None, contexts=None, appointments=None):
         """Collect source rows before overlays and overlap projection change their times."""
         day = self.calendar_date(now)
         rows = []
@@ -380,14 +405,23 @@ class Engine:
                     deviation["sleeping"] = False
                     rows.append(deviation)
         # Calendar revisions are projected separately; original daily plans remain immutable.
-        calendar = self.store.data.get("calendar_todos")
-        if calendar is not None:
+        if appointments is None and "calendar_todos" in self.store.data:
+            appointments = self.store.data["calendar_todos"].values()
+        if appointments is not None:
             rows = [row for row in rows if not row["id"].startswith("todo:")]
-            rows.extend(dict(row) for row in calendar.values() if parse(row["end"]) > now - timedelta(days=3))
+            rows.extend(dict(row) for row in appointments if parse(row["end"]) > now - timedelta(days=3))
         return rows
 
     def effective_blocks(self, now, until=None, contexts=None):
-        rows = self._schedule_blocks(now, until, contexts)
+        if until is not None or contexts is not None:
+            return self._project_blocks(now, until, contexts)
+        key = (self.calendar_date(now), self.event_revision, self.store.data["sleep_debt_minutes"])
+        if self._schedule_cache is None or self._schedule_cache[0] != key:
+            self._schedule_cache = (key, self._project_blocks(now))
+        return [dict(row) for row in self._schedule_cache[1]]
+
+    def _project_blocks(self, now, until=None, contexts=None, appointments=None):
+        rows = self._schedule_blocks(now, until, contexts, appointments)
         # Delays and compensation are overlays, never mutations of the original plan.
         for row in rows:
             overlay = self.store.data["overlays"].get(row["id"], {})
@@ -808,14 +842,23 @@ class Engine:
         )
         return future
 
-    def availability(self, start, end, contexts=None, appointments=None):
-        now = self.now()
+    def availability_window(self, start, end, now):
         left = parse(start)
         right = parse(end) if end else left + timedelta(hours=1)
         if left.tzinfo is None or right.tzinfo is None or right <= left:
             raise ValueError("需要有时区且结束晚于开始的时段")
-        if left < now or right > now + timedelta(days=365) or right - left > timedelta(days=7):
-            raise ValueError("检查未来365天内、长度不超过7天的时段")
+        if (
+            left < now - timedelta(seconds=2)
+            or right <= now
+            or left.astimezone(self.zone).date() > now.date() + timedelta(days=365)
+            or right - left > timedelta(days=7)
+        ):
+            raise ValueError("检查未来365天内开始、长度不超过7天的时段")
+        return left, right
+
+    def availability(self, start, end, contexts=None, appointments=None, *, now=None):
+        now = now or self.now()
+        left, right = self.availability_window(start, end, now)
         if right > now + timedelta(days=7):
             contexts = contexts or {}
             week = self.active_week()
@@ -837,11 +880,9 @@ class Engine:
                     for i, extra in enumerate(self.config.extras)
                     if not extra.date or extra.date == day.isoformat()
                 )
-            confirmed = [
-                *self.store.data["manual"],
-                *self.store.data.get("calendar_todos", {}).values(),
-                *(appointments or []),
-            ]
+            if appointments is None:
+                appointments = self.store.data.get("calendar_todos", {}).values()
+            confirmed = [*self.store.data["manual"], *appointments]
             hits = [row for row in confirmed if left < parse(row["end"]) and parse(row["start"]) < right]
             hard = [
                 row for row in hits if row.get("flexibility") == "locked" or not row.get("negotiable", True)
@@ -878,7 +919,7 @@ class Engine:
                 if valid
                 else "目标日调休资料不可验证，仅供参考",
             }
-        rows = self.effective_blocks(now, right, contexts)
+        rows = self._project_blocks(now, right, contexts, appointments)
         conflicts = [row for row in rows if left < parse(row["end"]) and parse(row["start"]) < right]
         hard = [row for row in conflicts if row["flexibility"] == "locked" or not row.get("negotiable", True)]
         status = (

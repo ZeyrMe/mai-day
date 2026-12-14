@@ -9,6 +9,18 @@ from .engine import parse
 from .frequency_lease import FrequencyLease, yield_peer
 from .runtime import confirmed_api, identity, optional_api, render
 
+MAX_ATTEMPTS = 4
+
+
+def backoff(record, now):
+    attempts = record.get("attempts", 0) + 1
+    record.update(
+        attempts=attempts,
+        at=now.isoformat(),
+        retry_at=(now + timedelta(minutes=2 ** (attempts - 1))).isoformat(),
+    )
+    return attempts < MAX_ATTEMPTS
+
 
 class Coordination:
     def __init__(self, plugin):
@@ -70,6 +82,12 @@ class Coordination:
         if not p.config.enabled:
             await self.restore()
             return
+        routes = p.store.data["routes"]
+        for stream in set(self.owned).union(p.store.data.get("frequency_adjust", {})) - routes.keys():
+            await self.restore(stream)
+        for index in (self.users, self.means, self.status, p.last_bot):
+            for stream in index.keys() - routes.keys():
+                del index[stream]
         state = p.engine.state()
         block = state["current_block"]
         sleeping_silent = bool(state["sleeping"] and p.config.sleep_silence)
@@ -125,40 +143,52 @@ class Coordination:
             await self._apply_adjust(stream, desired)
 
     async def restore(self, only=None):
-        await self.lease.release(self.plugin.ctx, only)
+        if only is None or only in self.owned:
+            await self.lease.release(self.plugin.ctx, only)
         recorded = self.plugin.store.data.setdefault("frequency_adjust", {})
         for stream in list(recorded):
             if (not only or only == stream) and stream not in self.owned:
                 del recorded[stream]
+                self.plugin.store.mark_dirty()
 
-    async def catchup(self, sleeping, previous):
+    async def catchup(self, sleeping, previous, *, process=True):
         p = self.plugin
         now = p.engine.now()
         if sleeping:
             if not previous or not previous["sleeping"]:
                 p.store.data["sleep_started_at"] = now.isoformat()
                 p.store.data["catchup_pending"] = False
-                p.store.save()
+                p.store.data["catchup_retries"] = {}
+                await p.store.commit()
             return
         if previous and previous["sleeping"]:
             p.store.data["catchup_pending"] = True
             p.store.data["wake_at"] = now.isoformat()
-            p.store.save()
-        if not p.store.data.get("catchup_pending"):
+            await p.store.commit()
+        if not process or not p.store.data.get("catchup_pending"):
             return
         failed = False
         start = p.store.data.get("sleep_started_at")
         if not start or not p.config.catchup.enabled:
+            p.store.data["catchup_pending"] = False
+            await p.store.commit()
             return
+        retries = p.store.data.setdefault("catchup_retries", {})
         for stream, route in list(p.store.data["routes"].items()):
             key = f"{stream}:{start}"
             if key in p.store.data.setdefault("catchup_done", {}):
                 continue
-            if p.stream_observation(stream) or not await p.target_in_scope(
-                route.get("platform", "qq"), route.get("group_id", ""), route.get("user_id", ""), stream
-            ):
+            retry = retries.get(key, {})
+            if retry.get("attempts", 0) >= MAX_ATTEMPTS:
+                continue
+            if retry and parse(retry["retry_at"]) > p.engine.now():
+                failed = True
                 continue
             try:
+                if p.stream_observation(stream) or not await p.target_in_scope(
+                    route.get("platform", "qq"), route.get("group_id", ""), route.get("user_id", ""), stream
+                ):
+                    continue
                 async with asyncio.timeout(p.config.catchup.timeout_seconds):
                     response = await p.ctx.message.get_by_time_in_chat(
                         stream,
@@ -193,6 +223,7 @@ class Coordination:
                     ]
                     count = len(valid)
                     self.status[stream] = {
+                        "at": now.isoformat(),
                         "messages_read": count,
                         "truncated": fetched_count >= p.config.catchup.max_messages,
                     }
@@ -225,11 +256,22 @@ class Coordination:
                         if not isinstance(appended, dict) or not appended.get("success"):
                             raise ValueError("插卡失败")
                     p.store.data["catchup_done"][key] = self.status[stream]
-                    p.store.save()
+                    retries.pop(key, None)
+                    await p.store.commit()
             except asyncio.CancelledError:
                 raise
-            except Exception:
-                failed = True
-                p.ctx.logger.exception("转醒爬楼失败，保留待处理状态")
-        p.store.data["catchup_pending"] = failed
-        p.store.save()
+            except Exception as exc:
+                pending = backoff(retry, p.engine.now())
+                failed |= pending
+                retries[key] = retry
+                await p.store.commit()
+                p.ctx.logger.warning(
+                    "会话 %s 补课失败（%s，第 %d 次），%s",
+                    stream,
+                    type(exc).__name__,
+                    retry["attempts"],
+                    "稍后重试" if pending else "本次睡眠不再重试",
+                )
+        if not failed:
+            p.store.data["catchup_pending"] = False
+            await p.store.commit()

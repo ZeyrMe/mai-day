@@ -59,10 +59,42 @@ async def write_adjust(ctx, stream, value):
 class FrequencyLease:
     def __init__(self):
         self.owned = {}
+        self.pending = {}
         self.lock = asyncio.Lock()
         self.revision = 0
         self.errors = {}
         self._warned_at = {}
+        self.journal = None
+
+    async def recover(self, ctx):
+        from .runtime import StateFile
+
+        self.journal = StateFile(
+            ctx.paths.data_dir / "frequency-leases.json", {"schema_version": 1, "owned": {}, "pending": {}}
+        )
+        self.owned = {
+            stream: (adjust_value(original), adjust_value(written))
+            for stream, (original, written) in self.journal.data["owned"].items()
+        }
+        self.pending = {
+            stream: adjust_value(value)
+            for stream, value in self.journal.data["pending"].items()
+            if stream in self.owned
+        }
+        return await self.release(ctx)
+
+    async def persist(self):
+        if self.journal is not None:
+            self.journal.data["owned"] = dict(self.owned)
+            self.journal.data["pending"] = dict(self.pending)
+            await self.journal.commit()
+
+    def matches(self, stream, value):
+        prior = self.owned.get(stream)
+        return prior is not None and (
+            math.isclose(value, prior[1])
+            or (stream in self.pending and math.isclose(value, self.pending[stream]))
+        )
 
     def failed(self, stream, reason):
         self.errors[stream] = reason
@@ -85,33 +117,47 @@ class FrequencyLease:
                     return False
                 value = await read_adjust(ctx, stream)
                 prior = self.owned.get(stream)
-                original = prior[0] if prior and math.isclose(value, prior[1]) else value
-                # Keep the tentative lease if RPC delivery is uncertain, so restore can reconcile it.
-                self.owned[stream] = (original, desired)
-                if math.isclose(value, desired) or await write_adjust(ctx, stream, desired):
-                    self.succeeded(stream)
-                    return True
-                self.failed(stream, "写入后读回的倍率与目标不一致")
-                if prior is None:
-                    self.owned.pop(stream, None)
-                else:
-                    self.owned[stream] = prior
+                tracked = self.matches(stream, value)
+                original = prior[0] if tracked else value
+                if not math.isclose(value, desired):
+                    self.owned[stream] = (original, value)
+                    self.pending[stream] = desired
+                    await self.persist()
+                    if not await write_adjust(ctx, stream, desired):
+                        self.pending.pop(stream)
+                        if not tracked:
+                            self.owned.pop(stream)
+                        self.failed(stream, "写入后读回的倍率与目标不一致")
+                        await self.persist()
+                        return False
+                if (
+                    prior != (original, desired)
+                    or stream in self.pending
+                    or (self.journal and self.journal.dirty)
+                ):
+                    self.owned[stream] = (original, desired)
+                    self.pending.pop(stream, None)
+                    await self.persist()
+                self.succeeded(stream)
+                return True
             except Exception as exc:
                 self.failed(stream, str(exc) or type(exc).__name__)
             return False
 
     async def release(self, ctx, only=None):
         async with self.lock:
+            if not self.owned or (only is not None and only not in self.owned):
+                return True
             self.revision += 1
             complete = True
             for stream in [only] if only else list(self.owned):
                 prior = self.owned.get(stream)
                 if prior is None:
                     continue
-                original, written = prior
+                original = prior[0]
                 try:
                     value = await read_adjust(ctx, stream)
-                    if math.isclose(value, written) and not math.isclose(value, original):
+                    if self.matches(stream, value) and not math.isclose(value, original):
                         if not await write_adjust(ctx, stream, original):
                             self.failed(stream, "恢复原倍率后读回不一致")
                             complete = False
@@ -121,5 +167,7 @@ class FrequencyLease:
                     complete = False
                     continue
                 self.owned.pop(stream, None)
+                self.pending.pop(stream, None)
                 self.succeeded(stream)
+            await self.persist()
             return complete

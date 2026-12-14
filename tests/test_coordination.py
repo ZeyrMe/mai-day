@@ -1,7 +1,8 @@
+import asyncio
 import importlib
-from datetime import datetime
+from datetime import datetime, timedelta
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 from conftest import module
@@ -16,6 +17,72 @@ def make(tmp_path):
     p.engine = module.Engine(p.config, p.store)
     p.engine.now = lambda: datetime.fromisoformat("2026-11-27T16:00:00+08:00")
     return p
+
+
+@pytest.mark.parametrize("after_delivery", [False, True])
+@pytest.mark.parametrize("cancel", [False, True])
+@pytest.mark.parametrize("reconcile", ["restart", "release", "retry", "foreign"])
+async def test_unconfirmed_wake_write_preserves_original_adjustment(
+    tmp_path, after_delivery, cancel, reconcile
+):
+    lease = make(tmp_path).coordination.lease
+    current = 0.73
+    started = asyncio.Event()
+
+    async def write(stream, value):
+        nonlocal current
+        if value == 1.05:
+            if after_delivery:
+                current = value
+            started.set()
+            if cancel:
+                await asyncio.Event().wait()
+            raise TimeoutError("not confirmed")
+        current = value
+        return True
+
+    ctx = SimpleNamespace(
+        paths=SimpleNamespace(data_dir=tmp_path),
+        frequency=SimpleNamespace(get_adjust=AsyncMock(side_effect=lambda stream: current), set_adjust=write),
+    )
+    assert await lease.recover(ctx)
+    assert await lease.apply(ctx, "group", 0.0)
+    pending = asyncio.create_task(lease.apply(ctx, "group", 1.05))
+    if cancel:
+        await asyncio.wait_for(started.wait(), timeout=2)
+        pending.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await pending
+    else:
+        assert not await pending
+    assert current == (1.05 if after_delivery else 0.0)
+    if reconcile == "restart":
+        lease = type(lease)()
+        assert await lease.recover(ctx)
+    else:
+        if reconcile == "retry":
+            assert await lease.apply(ctx, "group", 0.95)
+            assert lease.owned["group"] == (0.73, 0.95)
+            assert not lease.pending
+        if reconcile == "foreign":
+            current = 1.2
+        assert await lease.release(ctx)
+    assert current == (1.2 if reconcile == "foreign" else 0.73)
+    assert not lease.owned and not lease.pending
+    assert not lease.journal.data["owned"] and not lease.journal.data["pending"]
+
+
+async def test_legacy_lease_without_pending_writes_is_recoverable(tmp_path):
+    lease = make(tmp_path).coordination.lease
+    (tmp_path / "frequency-leases.json").write_text('{"schema_version":1,"owned":{"group":[0.8,0]}}')
+    ctx = SimpleNamespace(
+        paths=SimpleNamespace(data_dir=tmp_path),
+        frequency=SimpleNamespace(
+            get_adjust=AsyncMock(side_effect=[0, 0.8]), set_adjust=AsyncMock(return_value=True)
+        ),
+    )
+    assert await lease.recover(ctx)
+    ctx.frequency.set_adjust.assert_awaited_once_with("group", 0.8)
 
 
 def test_block_local_jitter_zero_and_locked_negotiation_cannot_be_overridden(tmp_path):
@@ -215,3 +282,81 @@ async def test_low_energy_without_text_still_reduces_frequency_on_fixed_schedule
     p.config.low_energy.enabled = False
     await p.coordination.frequency()
     assert current["value"] == pytest.approx(p.config.weights.locked)
+
+
+async def test_private_routes_do_not_invalidate_pending_adjustments_and_removed_routes_restore(tmp_path):
+    plugin = make(tmp_path)
+    plugin._set_context(SimpleNamespace())
+    plugin.store.data["routes"]["private"] = {"user_id": "123"}
+    plugin.coordination.owned["gone"] = (0.75, 0.0)
+    plugin.coordination.lease.release = AsyncMock()
+    await plugin.sync_frequency()
+    plugin.coordination.lease.release.assert_awaited_once_with(plugin.ctx, "gone")
+
+
+async def test_catchup_retries_failed_stream_only_after_backoff_and_stops(tmp_path):
+    plugin = make(tmp_path)
+    now = plugin.engine.now()
+    plugin.engine.now = lambda: now
+    plugin.store.data["routes"] = {name: {"platform": "qq", "group_id": name} for name in ("bad", "good")}
+    history = AsyncMock(side_effect=[RuntimeError(), [], RuntimeError(), RuntimeError(), RuntimeError()])
+    plugin._set_context(SimpleNamespace(message=SimpleNamespace(get_by_time_in_chat=history), logger=Mock()))
+    await plugin.coordination.catchup(True, None)
+    await plugin.coordination.catchup(False, {"sleeping": True})
+    assert history.await_count == 2
+    assert plugin.store.data["catchup_pending"]
+    plugin.store = module.StateFile(plugin.store.path, module.initial_state())
+    for minutes in (1, 2, 4):
+        now += timedelta(minutes=minutes, seconds=-1)
+        count = history.await_count
+        await plugin.coordination.catchup(False, None)
+        assert history.await_count == count
+        now += timedelta(seconds=1)
+        await plugin.coordination.catchup(False, None)
+        assert history.await_count == count + 1
+    assert [call.args[0] for call in history.await_args_list] == ["bad", "good", "bad", "bad", "bad"]
+    assert not plugin.store.data["catchup_pending"]
+
+
+async def test_greeting_reuses_generated_text_after_failed_send_and_does_not_block_peers(tmp_path):
+    plugin = make(tmp_path)
+    now = plugin.engine.now()
+    plugin.engine.now = lambda: now
+    plugin.config.good_morning_mode = "proactive"
+    plugin.config.targets = [module.config_models.Target(group_id=name) for name in ("1000", "1001")]
+    plugin.store.data["routes"] = {
+        name: {"platform": "qq", "group_id": name, "human_at": now.isoformat()} for name in ("1000", "1001")
+    }
+    send = AsyncMock(side_effect=[RuntimeError(), True, True])
+    generate = AsyncMock(return_value={"success": True, "text": "早呀"})
+    plugin._set_context(
+        SimpleNamespace(
+            maisaka=SimpleNamespace(reply=SimpleNamespace(generate=generate)),
+            send=SimpleNamespace(text=send),
+            logger=Mock(),
+        )
+    )
+    state = plugin.engine.state()
+    await plugin.greet(state, {"sleeping": True})
+    assert "1001" in plugin.store.data["shared_at"] and "1000" in plugin.greeting_retries
+    await plugin.greet(state, state)
+    assert send.await_count == 2
+    now += timedelta(minutes=1)
+    await plugin.greet(state, state)
+    assert send.await_count == 3 and generate.await_count == 2
+    assert not plugin.greeting_retries and "1000" in plugin.store.data["shared_at"]
+
+
+async def test_tick_syncs_once_without_waiting_for_model_and_cancels_background_work(tmp_path, monkeypatch):
+    plugin = make(tmp_path)
+    plugin._set_context(SimpleNamespace(logger=Mock()))
+    plugin.prepare_day = AsyncMock(side_effect=asyncio.Event().wait)
+    plugin.sync_frequency = AsyncMock()
+    plugin.backfill_stories = AsyncMock()
+    monkeypatch.setattr(asyncio, "sleep", AsyncMock(side_effect=[None, asyncio.CancelledError()]))
+    with pytest.raises(asyncio.CancelledError):
+        await plugin.loop()
+    plugin.sync_frequency.assert_awaited_once()
+    pending = plugin.background_jobs["prepare"]
+    await plugin.on_unload()
+    assert pending.cancelled()

@@ -89,14 +89,19 @@ async def test_public_reference_envelope_and_local_resolver_do_not_recurse():
 
 async def test_all_reference_lookups_share_one_deadline():
     gate = ScopeGate()
+    attempted = []
 
     async def delayed(*args, **kwargs):
-        await asyncio.sleep(1)
+        attempted.append(args)
+        await asyncio.Event().wait()
 
     ctx = SimpleNamespace(api=SimpleNamespace(get=delayed), logger=Mock())
     config = ScopeConfig(mode="whitelist", groups=["@set:a", "@set:b"], api_timeout_seconds=0.01)
-    async with asyncio.timeout(0.1):
+    async with asyncio.timeout(2):
         assert not await gate.allows(config, chat(), ctx)
+    assert len(attempted) == 1
+    assert set(gate.cache) == {"@set:a", "@set:b"}
+    assert all(deadline <= asyncio.get_running_loop().time() + 5 for deadline, _ in gate.cache.values())
     assert ctx.logger.warning.call_count == 1
 
 

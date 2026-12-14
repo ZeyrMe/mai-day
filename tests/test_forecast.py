@@ -23,7 +23,7 @@ def test_far_holiday_uses_rest_template_without_persisting_plan(tmp_path):
     assert p.engine.availability(start, end, contexts, [appointment])["availability"] == "conflict_locked"
 
 
-@pytest.mark.parametrize("days", [8, 60, 364])
+@pytest.mark.parametrize("days", [8, 60, 364, 365])
 async def test_api_supports_far_dates_without_day_plan_side_effects(tmp_path, days):
     p = make(tmp_path)
     target = p.engine.now() + timedelta(days=days)
@@ -32,11 +32,33 @@ async def test_api_supports_far_dates_without_day_plan_side_effects(tmp_path, da
     assert not p.store.data["plans"]
 
 
+async def test_calendar_immediate_start_allows_transit_but_rejects_expired_slots(tmp_path):
+    plugin = make(tmp_path)
+    now = plugin.engine.now()
+    start = (now - timedelta(milliseconds=50)).isoformat()
+    answer = await plugin.api_availability(start, calendar_contexts={})
+    assert answer["success"] and answer["data"]["horizon"] == "near"
+    for invalid in (now - timedelta(minutes=1), now + timedelta(days=366)):
+        assert not (await plugin.api_availability(invalid.isoformat(), calendar_contexts={}))["success"]
+    expired = await plugin.api_availability(start, end=now.isoformat(), calendar_contexts={})
+    assert not expired["success"]
+
+
 async def test_near_query_does_not_claim_daily_intent_attempt(tmp_path):
     p = make(tmp_path)
     answer = await p.api_availability((p.engine.now() + timedelta(hours=1)).isoformat())
     assert answer["success"] and answer["data"]["horizon"] == "near"
     assert not p.store.data["plans"]
+
+
+async def test_calendar_supplies_workdays_without_nested_calls(tmp_path):
+    plugin = make(tmp_path)
+    tomorrow = plugin.engine.now().date() + timedelta(days=1)
+    answer = await plugin.api_availability(
+        f"{tomorrow}T10:00:00+08:00", calendar_contexts={str(tomorrow): {"is_workday": True, "valid": True}}
+    )
+    assert answer["data"]["availability"] == "conflict_locked"
+    plugin.ctx.api.get.assert_not_awaited()
 
 
 async def test_far_mutual_appointment_is_hard_even_when_marked_soft(tmp_path):

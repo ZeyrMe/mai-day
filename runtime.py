@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import os
 import re
@@ -236,11 +237,15 @@ async def optional_api(ctx: Any, full_name: str, **kwargs: Any) -> Any:
         return None
 
 
-async def confirmed_api(ctx: Any, full_name: str, **kwargs: Any) -> Any:
+class PeerRejected(RuntimeError):
+    """The peer processed this request and returned a business refusal."""
+
+
+async def confirmed_api(ctx: Any, full_name: str, *, timeout_seconds: float = 1.2, **kwargs: Any) -> Any:
     """Absent optional peer returns None; an installed but failed peer is retryable."""
     if not hasattr(ctx, "api"):
         return None
-    async with asyncio.timeout(1.2):
+    async with asyncio.timeout(timeout_seconds):
         if not await ctx.api.get(full_name, version="1"):
             return None
         payload = await ctx.api.call(full_name, version="1", **kwargs)
@@ -248,6 +253,8 @@ async def confirmed_api(ctx: Any, full_name: str, **kwargs: Any) -> Any:
         if not payload.get("success"):
             raise RuntimeError("Peer transport failed: " + full_name)
         payload = payload["result"]
+    if isinstance(payload, dict) and payload.get("schema_version") == 1 and payload.get("success") is False:
+        raise PeerRejected("Peer refused request: " + full_name)
     if not isinstance(payload, dict) or not payload.get("success"):
         raise RuntimeError("Peer operation failed: " + full_name)
     return payload.get("data")
@@ -266,8 +273,14 @@ async def service_output(ctx: Any, operation: Any, *args: Any, kind="text", **kw
     """Authorize one mechanical send without turning it into role activity."""
     stream = str(args[-1])
     text = str(args[0]) if kind == "text" else ""
+    extra = {}
+    if kind == "image":
+        content = args[0] if len(args) == 2 else args[:-1]
+        if not isinstance(content, str):
+            content = json.dumps(content, sort_keys=True, separators=(",", ":"))
+        extra["image_sha256"] = hashlib.sha256(content.encode()).hexdigest()
     grant = await optional_api(
-        ctx, "zeyr.mai-day.authorize_service_send", stream_id=stream, text=text, kind=kind
+        ctx, "zeyr.mai-day.authorize_service_send", stream_id=stream, text=text, kind=kind, **extra
     )
     grant_id = str((grant or {}).get("grant_id") or "")
     try:

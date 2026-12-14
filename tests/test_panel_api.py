@@ -83,6 +83,9 @@ async def test_panel_runtime_schedule_scope_and_async_story(plugin_class, tmp_pa
                         "title": "宅家摸鱼",
                         "flexibility": "open",
                         "sleeping": False,
+                        "max_shift_minutes": 7,
+                        "negotiable": False,
+                        "reply_weight": 0.25,
                     },
                     {
                         "start": "23:00",
@@ -114,6 +117,10 @@ async def test_panel_runtime_schedule_scope_and_async_story(plugin_class, tmp_pa
     assert saved["success"] is True
     assert plugin.engine.active_preset() == "relaxed"
     assert plugin.engine.active_week().weekdays[0].title == "宅家摸鱼"
+    block = (await plugin.api_panel_snapshot())["data"]["week_template"]["weekdays"][0]
+    assert block["max_shift_minutes"] == 7
+    assert block["negotiable"] is False
+    assert block["reply_weight"] == 0.25
     assert plugin.daily_polish_enabled() is True
     assert plugin.story_backfill_enabled() is True
 

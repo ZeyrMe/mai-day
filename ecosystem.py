@@ -203,7 +203,10 @@ class ScopeGate:
                 if logger:
                     logger.warning("公共范围引用 %s 暂不可用，排除规则将拒绝当前请求", ref)
                 self.warned.add(ref)
-        self.cache[ref] = (time.monotonic() + config.reference_cache_seconds, data)
+        lifetime = config.reference_cache_seconds
+        if not data or data.get("resolved") is not True:
+            lifetime = min(lifetime, 5)
+        self.cache[ref] = (time.monotonic() + lifetime, data)
         return data
 
     async def allows(self, config, chat, ctx=None, local=None, overrides=None):
@@ -249,7 +252,7 @@ class ScopeGate:
                     pending.discard(ref)
         except TimeoutError:
             for ref in pending:
-                self.cache[ref] = (time.monotonic() + config.reference_cache_seconds, None)
+                self.cache[ref] = (time.monotonic() + min(config.reference_cache_seconds, 5), None)
             logger = getattr(ctx, "logger", None)
             if logger and "timeout" not in self.warned:
                 logger.warning("公共范围引用查询超时，排除规则将拒绝当前请求")

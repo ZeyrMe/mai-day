@@ -87,14 +87,37 @@ def test_daily_pruning_preserves_monotonic_revision_and_recent_state(engine):
     ]
     engine.store.data["settlements"]["old"] = {"at": "2026-11-01T12:00:00+08:00"}
     engine.store.data["settlements"]["recent"] = {"at": now.isoformat()}
+    old = "2026-11-01T12:00:00+08:00"
+    engine.store.data["routes"] = {"old": {"human_at": old}, "recent": {"seen_at": now.isoformat()}}
+    engine.store.data["catchup_done"] = {"expired": {"at": old}, "recent": {"at": now.isoformat()}}
+    engine.store.data["shared_at"] = {"old": old, "recent": now.isoformat()}
     engine.prune_history(now)
     assert [row["id"] for row in engine.store.data["events"]] == ["recent"]
     assert [row["id"] for row in engine.store.data["manual"]] == ["recent"]
     assert "old" not in engine.store.data["settlements"]
     assert "recent" in engine.store.data["settlements"]
+    for state_key in ("routes", "catchup_done", "shared_at"):
+        assert list(engine.store.data[state_key]) == ["recent"]
     revision = engine.event_revision
     engine.event("test", "new", now)
     assert engine.event_revision == revision + 1
+
+
+def test_projection_cache_returns_independent_rows_and_refreshes_when_appointments_change(
+    engine, monkeypatch
+):
+    from unittest.mock import Mock
+
+    project = Mock(wraps=engine._project_blocks)
+    monkeypatch.setattr(engine, "_project_blocks", project)
+    now = engine.now()
+    first = engine.effective_blocks(now)
+    first[0]["title"] = "外部修改"
+    assert engine.effective_blocks(now + timedelta(minutes=2))[0]["title"] != "外部修改"
+    assert project.call_count == 1
+    engine.sync_calendar([], now)
+    engine.effective_blocks(now)
+    assert project.call_count == 2
 
 
 def test_todos_only_self_or_mutual_and_locked_conflicts_are_visible(engine):
