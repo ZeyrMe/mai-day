@@ -167,6 +167,168 @@ async def test_frequency_is_parallel_across_streams_and_serial_per_stream(tmp_pa
     assert not module.StateFile(lease.journal.path, {"schema_version": 1}).data["owned"]
 
 
+@pytest.fixture
+def cold_group(tmp_path, monkeypatch):
+    clock = Mock(return_value=100.0)
+    monkeypatch.setattr(f"{module.__package__}.coordination.time", SimpleNamespace(monotonic=clock))
+    plugin = make(tmp_path)
+    state = {"sleeping": True, "current_block": {"reply_weight": 0.75}}
+    plugin.engine.state = lambda: state
+    plugin.store.data["routes"]["cold"] = {"platform": "qq", "group_id": "room"}
+    active = {}
+
+    async def adjust(stream, value):
+        if stream in active:
+            active[stream] = value
+        return True
+
+    write = AsyncMock(side_effect=adjust)
+    plugin._set_context(
+        SimpleNamespace(
+            api=SimpleNamespace(get=AsyncMock(return_value=None)),
+            frequency=SimpleNamespace(
+                get_adjust=AsyncMock(side_effect=lambda stream: active.get(stream, 1.0)), set_adjust=write
+            ),
+        )
+    )
+    return SimpleNamespace(plugin=plugin, clock=clock, state=state, active=active, write=write)
+
+
+async def test_cold_frequency_retries_per_stream_at_capped_deadlines(cold_group):
+    plugin = cold_group.plugin
+    coordination = plugin.coordination
+    await plugin.sync_frequency()
+    cold_group.write.assert_awaited_once_with("cold", 0.0)
+    assert "cold" in coordination.lease.errors and not coordination.owned
+    plugin.store.data["routes"]["other"] = {"platform": "qq", "group_id": "other"}
+    cold_group.active["other"] = 0.6
+    cold_group.write.reset_mock()
+    await plugin.sync_frequency()
+    cold_group.write.assert_awaited_once_with("other", 0.0)
+    assert coordination.owned == {"other": (0.6, 0.0)}
+
+    delays = (60, 120, 240, 480, 900, 900)
+    for attempt, delay in enumerate(delays, start=1):
+        cold_group.write.reset_mock()
+        cold_group.clock.return_value += delay - 1
+        await plugin.sync_frequency()
+        cold_group.write.assert_not_awaited()
+        assert "cold" in coordination.lease.errors
+        if attempt == len(delays):
+            cold_group.active["cold"] = 0.8
+        cold_group.clock.return_value += 1
+        await plugin.sync_frequency()
+        cold_group.write.assert_awaited_once_with("cold", 0.0)
+    assert coordination.owned["cold"] == (0.8, 0.0)
+    assert not coordination.lease.errors and not coordination.frequency_retries
+
+
+@pytest.mark.parametrize(
+    "change,expected",
+    [("sleep", 0.0), ("observation", 0.0), ("weight", 0.9), ("seen_at", 0.75), ("message_id", 0.75)],
+)
+async def test_cold_frequency_rechecks_changed_policy_or_route_immediately(cold_group, change, expected):
+    plugin = cold_group.plugin
+    cold_group.state["sleeping"] = False
+    await plugin.sync_frequency()
+    await plugin.sync_frequency()
+    cold_group.write.assert_awaited_once_with("cold", 0.75)
+    if change == "sleep":
+        cold_group.state["sleeping"] = True
+    elif change == "observation":
+        plugin.config.passive_observation_groups = [
+            module.config_models.Target(platform="qq", group_id="room")
+        ]
+    elif change == "weight":
+        cold_group.state["current_block"]["reply_weight"] = 0.9
+    else:
+        route = plugin.store.data["routes"]["cold"]
+        route[change] = plugin.engine.now().isoformat() if change == "seen_at" else "new-message"
+    cold_group.write.reset_mock()
+    await plugin.sync_frequency()
+    cold_group.write.assert_awaited_once_with("cold", expected)
+
+
+@pytest.mark.parametrize("is_bot", [False, True])
+async def test_cold_frequency_inbound_allows_next_tick_after_runtime_creation(cold_group, is_bot):
+    plugin = cold_group.plugin
+    await plugin.sync_frequency()
+    assert "cold" in plugin.coordination.frequency_retries
+    cold_group.write.reset_mock()
+    await plugin.observe_message(
+        message={
+            "platform": "qq",
+            "session_id": "cold",
+            "message_id": "incoming",
+            "is_bot": is_bot,
+            "message_info": {"group_info": {"group_id": "room"}, "user_info": {"user_id": "speaker"}},
+        }
+    )
+    if not is_bot:
+        cold_group.write.assert_awaited_once_with("cold", 0.0)
+    assert not plugin.coordination.frequency_retries
+    cold_group.active["cold"] = 0.85
+    await plugin.sync_frequency()
+    assert plugin.coordination.owned["cold"] == (0.85, 0.0)
+    assert not plugin.coordination.lease.errors
+
+
+async def test_explicit_silence_bypasses_cold_frequency_backoff(cold_group):
+    plugin = cold_group.plugin
+    await plugin.sync_frequency()
+    cold_group.active["cold"] = 0.8
+    assert await plugin.coordination.silence_stream("cold")
+    assert cold_group.active["cold"] == 0.0
+    assert not plugin.coordination.frequency_retries
+
+
+@pytest.mark.parametrize("action", ["evict", "disable"])
+async def test_restoring_cold_frequency_clears_errors_and_retries(cold_group, action):
+    plugin = cold_group.plugin
+    await plugin.sync_frequency()
+    assert "cold" in plugin.coordination.frequency_retries
+    if action == "evict":
+        del plugin.store.data["routes"]["cold"]
+    else:
+        plugin.config.enabled = False
+    await plugin.sync_frequency()
+    assert not plugin.coordination.frequency_retries and not plugin.coordination.lease.errors
+
+
+@pytest.mark.parametrize("pending", [False, True])
+async def test_owned_or_unconfirmed_frequency_write_never_backs_off(cold_group, pending):
+    plugin = cold_group.plugin
+    lease = plugin.coordination.lease
+    if pending:
+        cold_group.write.side_effect = TimeoutError()
+    else:
+        lease.owned["cold"] = (0.85, 1.0)
+    await plugin.sync_frequency()
+    assert "cold" in lease.errors and "cold" in lease.owned
+    assert ("cold" in lease.pending) is pending
+    assert not plugin.coordination.frequency_retries
+    await plugin.sync_frequency()
+    assert cold_group.write.await_count == 2
+
+
+async def test_stale_frequency_revision_does_not_count_as_failed_write(cold_group, monkeypatch):
+    plugin = cold_group.plugin
+    lease = plugin.coordination.lease
+    apply = lease.apply
+
+    async def handoff(ctx, stream, desired, **kwargs):
+        await lease.release(ctx, stream)
+        return await apply(ctx, stream, desired, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(lease, "apply", handoff)
+        await plugin.sync_frequency()
+    cold_group.write.assert_not_awaited()
+    assert not plugin.coordination.frequency_retries and not lease.errors
+    await plugin.sync_frequency()
+    cold_group.write.assert_awaited_once_with("cold", 0.0)
+
+
 def test_block_local_jitter_zero_and_locked_negotiation_cannot_be_overridden(tmp_path):
     p = make(tmp_path)
     p.config.preset = "custom"

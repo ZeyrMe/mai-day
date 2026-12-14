@@ -326,6 +326,7 @@ class Plugin(NarrativeMixin, EcosystemMixin, MaiBotPlugin):
         await asyncio.gather(*jobs, return_exceptions=True)
         self.greeting_retries.clear()
         self.coordination.summaries.clear()
+        self.coordination.frequency_retries.clear()
 
     def schedule_background(self, name, operation, *args):
         current = self.background_jobs.get(name)
@@ -422,6 +423,7 @@ class Plugin(NarrativeMixin, EcosystemMixin, MaiBotPlugin):
         platform, uid, group, stream = identity(message)
         if not stream:
             return {"action": "continue"}
+        self.coordination.frequency_retries.pop(stream, None)
         now = self.engine.now()
         routes = self.store.data["routes"]
         route = routes.pop(stream, {})

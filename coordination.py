@@ -3,6 +3,7 @@
 import asyncio
 import contextlib
 import json
+import time
 from datetime import timedelta
 
 from .engine import parse
@@ -42,6 +43,7 @@ class Coordination:
         self.status = {}
         self.means = {}
         self.summaries = {}
+        self.frequency_retries = {}
 
     def participant(self, stream, user, now):
         config = self.plugin.config.weights
@@ -74,12 +76,36 @@ class Coordination:
         if not p.config.enabled or not p.store.data["routes"].get(stream, {}).get("group_id"):
             return False
         if await self.lease.apply(p.ctx, stream, desired, handoff=self.take_frequency, revision=revision):
+            self.frequency_retries.pop(stream, None)
             recorded = p.store.data.setdefault("frequency_adjust", {})
             if recorded.get(stream) != desired:
                 recorded[stream] = desired
                 p.store.mark_dirty()
             return True
         return False
+
+    async def sync_adjust(self, stream, desired, revision, state):
+        retry = self.frequency_retries.get(stream)
+        if stream in self.owned or stream in self.lease.pending:
+            self.frequency_retries.pop(stream, None)
+            retry = None
+        elif retry and retry["state"] == state and time.monotonic() < retry["retry_at"]:
+            return
+        if await self._apply_adjust(stream, desired, revision=revision):
+            return
+        if (
+            revision.is_set()
+            or stream in self.owned
+            or stream in self.lease.pending
+            or stream not in self.lease.errors
+        ):
+            return
+        delay = min(900, retry["delay"] * 2) if retry and retry["state"] == state else 60
+        self.frequency_retries[stream] = {
+            "state": state,
+            "delay": delay,
+            "retry_at": time.monotonic() + delay,
+        }
 
     async def silence_stream(self, stream):
         p = self.plugin
@@ -107,7 +133,15 @@ class Coordination:
         tracked = set(self.owned).union(self.lease.errors, p.store.data.get("frequency_adjust", {}))
         targets = {stream: None for stream in tracked - routes.keys()}
         targets.update(routes)
-        for index in (self.users, self.means, self.status, self.summaries, p.last_bot, p.greeting_retries):
+        for index in (
+            self.users,
+            self.means,
+            self.status,
+            self.summaries,
+            self.frequency_retries,
+            p.last_bot,
+            p.greeting_retries,
+        ):
             for stream in index.keys() - routes.keys():
                 del index[stream]
         state = p.engine.state()
@@ -140,8 +174,10 @@ class Coordination:
         await p.check_observation(route.get("platform", "qq"), route["group_id"])
         if p.store.data["routes"].get(stream) is not route:
             return
-        if p.stream_observation(stream):
-            await self._apply_adjust(stream, 0.0, revision=revision)
+        observed = p.stream_observation(stream)
+        state = (observed, sleeping_silent, day, route.get("seen_at"), route.get("message_id"))
+        if observed:
+            await self.sync_adjust(stream, 0.0, revision, state)
             return
         allowed = await self._route_in_scope(stream, route)
         weights = p.config.weights
@@ -173,7 +209,7 @@ class Coordination:
             await self.restore(stream)
             return
         if sleeping_silent:
-            await self._apply_adjust(stream, 0.0, revision=revision)
+            await self.sync_adjust(stream, 0.0, revision, state)
             return
         weight = float((relation or {}).get("weight", 1))
         if weights.normalize_circle:
@@ -182,9 +218,13 @@ class Coordination:
             self.means[stream] = mean
             weight /= mean
         desired = max(weights.min_adjust, min(weights.max_adjust, day * weight)) if day else 0
-        await self._apply_adjust(stream, desired, revision=revision)
+        await self.sync_adjust(stream, desired, revision, state)
 
     async def restore(self, only=None):
+        if only is None:
+            self.frequency_retries.clear()
+        else:
+            self.frequency_retries.pop(only, None)
         if only is None or only in self.owned or only in self.lease.errors or only in self.lease.checks:
             await self.lease.release(self.plugin.ctx, only)
         recorded = self.plugin.store.data.setdefault("frequency_adjust", {})
