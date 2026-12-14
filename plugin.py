@@ -14,7 +14,7 @@ from maibot_sdk.config_widgets import ConfigWidget, ConfigWidgetState
 from maibot_sdk.types import HookOrder, ToolParameterInfo
 
 from .config_models import Block, Config, Week, presets
-from .coordination import Coordination, backoff
+from .coordination import Coordination, backoff, run_routes
 from .ecosystem import ChatIdentity, EcosystemMixin
 from .engine import Engine, initial_state, parse
 from .narrative import NarrativeMixin, parse_json_object
@@ -65,6 +65,7 @@ class Plugin(NarrativeMixin, EcosystemMixin, MaiBotPlugin):
         self.service_grants = {}
         self.greeting_retries = {}
         self.background_jobs = {}
+        self.silence_jobs = {}
         self.observation_peers = set()
         self.observation_checks = {}
         self.prepare_lock = asyncio.Lock()
@@ -145,6 +146,7 @@ class Plugin(NarrativeMixin, EcosystemMixin, MaiBotPlugin):
     async def on_load(self):
         self.store = StateFile(self.ctx.paths.data_dir / "life.json", initial_state())
         self.engine = Engine(self.config, self.store)
+        self.engine.prune_routes(self.engine.now())
         await self.coordination.lease.recover(self.ctx)
         repaired = self.engine.repair_sleep_overlays()
         if repaired:
@@ -196,26 +198,33 @@ class Plugin(NarrativeMixin, EcosystemMixin, MaiBotPlugin):
             if not self.config.enabled:
                 await self.sync_frequency()
 
-    async def prepare_day(self):
-        if self.prepare_lock.locked():
-            return
-        async with self.prepare_lock:
-            await self._prepare_day()
-
-    async def _prepare_day(self):
+    async def prepare_schedule(self):
         now = self.engine.now()
         day = self.engine.calendar_date(now)
         key = day.isoformat()
-        context, todos = await asyncio.gather(
+        yesterday = day - timedelta(days=1)
+        plans = self.store.data["plans"]
+        lookups = [
             optional_api(self.ctx, "zeyr.mai-calendar.get_day_context", date=key),
             optional_api(
                 self.ctx,
                 "zeyr.mai-calendar.get_schedulable_todos",
-                date=(day - timedelta(days=1)).isoformat(),
+                date=yesterday.isoformat(),
                 days=9,
             ),
-        )
-        new = key not in self.store.data["plans"]
+        ]
+        if key not in plans and yesterday.isoformat() not in plans:
+            lookups.append(
+                optional_api(self.ctx, "zeyr.mai-calendar.get_day_context", date=yesterday.isoformat())
+            )
+        context, todos, *prior = await asyncio.gather(*lookups)
+        if self.engine.calendar_date(self.engine.now()) != day or not self.config.enabled:
+            return None
+        if prior and prior[0] and yesterday.isoformat() not in plans:
+            plans[yesterday.isoformat()] = self.engine.draft(yesterday, prior[0])
+            self.engine.invalidate_schedule()
+            self.store.mark_dirty()
+        new = key not in plans
         if todos is not None:
             self.engine.sync_calendar(todos.get("items", []), now)
         if not new and self.store.data["plans"][key].get("calendar_pending") and context is not None:
@@ -228,15 +237,29 @@ class Plugin(NarrativeMixin, EcosystemMixin, MaiBotPlugin):
                 previous.pop("calendar_pending", None)
                 self.store.mark_dirty()
         if new:
-            routine = await optional_api(self.ctx, "zeyr.mai-profile.get_snapshot", topic="routine")
             plan = self.engine.draft(day, context)
             plan["calendar_pending"] = context is None
+            plans[key] = plan
+            self.engine.invalidate_schedule()
+            self.store.mark_dirty()
+            return plan
+        return None
+
+    async def prepare_day(self):
+        async with self.prepare_lock:
+            day = self.engine.calendar_date(self.engine.now())
+            key = day.isoformat()
+            plan = self.store.data["plans"].get(key)
+            if not plan or "routine" in plan:
+                plan = await self.prepare_schedule()
+            if not plan:
+                return
+            context = plan.get("calendar", {})
+            routine = await optional_api(self.ctx, "zeyr.mai-profile.get_snapshot", topic="routine")
             plan["routine"] = (routine or {}).get("entries", [])
-            if self.daily_polish_enabled():
+            if self.daily_polish_enabled() and not plan.get("polish_attempted"):
                 plan["polish_attempted"] = True
                 # Persist the attempt before awaiting: restarts cannot repeat today's model call.
-                self.store.data["plans"][key] = plan
-                self.engine.invalidate_schedule()
                 await self.store.commit()
                 try:
                     background = await self.narrative_background()
@@ -268,7 +291,7 @@ class Plugin(NarrativeMixin, EcosystemMixin, MaiBotPlugin):
                                         "calendar": self.narrative_calendar(context),
                                         "appointments": [
                                             self.sanitize_projection(row)
-                                            for row in (todos or {}).get("items", [])
+                                            for row in self.store.data.get("calendar_todos", {}).values()
                                         ],
                                         "mood_hint": self.config.daily_polish.mood_hint,
                                         "min_split_minutes": self.config.daily_polish.min_split_minutes,
@@ -283,7 +306,6 @@ class Plugin(NarrativeMixin, EcosystemMixin, MaiBotPlugin):
                     self.polish_open_blocks(plan, titles)
                 except Exception:
                     self.ctx.logger.warning("每日意图未生成，保留原始日程")
-            self.store.data["plans"].setdefault(key, plan)
             self.engine.invalidate_schedule()
             self.store.mark_dirty()
 
@@ -291,12 +313,19 @@ class Plugin(NarrativeMixin, EcosystemMixin, MaiBotPlugin):
         async with self.frequency_lock:
             await self.coordination.frequency()
 
-    async def stop_background(self):
-        for task in self.background_jobs.values():
-            task.cancel()
-        await asyncio.gather(*self.background_jobs.values(), return_exceptions=True)
-        self.background_jobs.clear()
+    async def stop_background(self, names=None):
+        jobs = [
+            self.background_jobs.pop(name)
+            for name in list(names or self.background_jobs)
+            if name in self.background_jobs
+        ]
+        jobs.extend(self.silence_jobs.values())
+        for task in jobs:
+            if not task.cancelling():
+                task.cancel()
+        await asyncio.gather(*jobs, return_exceptions=True)
         self.greeting_retries.clear()
+        self.coordination.summaries.clear()
 
     def schedule_background(self, name, operation, *args):
         current = self.background_jobs.get(name)
@@ -316,20 +345,20 @@ class Plugin(NarrativeMixin, EcosystemMixin, MaiBotPlugin):
         while True:
             try:
                 if self.config.enabled:
+                    key = self.engine.calendar_date(self.engine.now()).isoformat()
+                    if key not in self.store.data["plans"]:
+                        await self.prepare_schedule()
+                        if key not in self.store.data["plans"]:
+                            continue
                     self.schedule_background("prepare", self.prepare_day)
                     state, previous = self.engine.transition()
                     if not self.story_task or self.story_task.done():
                         self.story_task = asyncio.create_task(self.backfill_stories(), name="mai-day-stories")
                     self.engine.prune_history(self.engine.now())
                     if previous and state["sleeping"] != previous["sleeping"]:
-                        for name in ("catchup", "greeting"):
-                            current = self.background_jobs.pop(name, None)
-                            if current:
-                                current.cancel()
-                                await asyncio.gather(current, return_exceptions=True)
-                        self.greeting_retries.clear()
+                        await self.stop_background(("catchup", "greeting", "frequency"))
                     await self.coordination.catchup(state["sleeping"], previous, process=False)
-                await self.sync_frequency()
+                self.schedule_background("frequency", self.sync_frequency)
                 if self.config.enabled:
                     if self.store.data.get("catchup_pending"):
                         self.schedule_background("catchup", self.coordination.catchup, False, None)
@@ -394,7 +423,11 @@ class Plugin(NarrativeMixin, EcosystemMixin, MaiBotPlugin):
         if not stream:
             return {"action": "continue"}
         now = self.engine.now()
-        route = self.store.data["routes"].setdefault(stream, {})
+        routes = self.store.data["routes"]
+        route = routes.pop(stream, {})
+        routes[stream] = route
+        while len(routes) > self.config.scope.max_tracked_streams:
+            routes.pop(next(iter(routes)))
         route.update(
             platform=platform,
             group_id=group,
@@ -443,10 +476,25 @@ class Plugin(NarrativeMixin, EcosystemMixin, MaiBotPlugin):
             self.state_dirty = False
         await self.store.flush()
 
-    async def try_silence(self, stream):
-        with contextlib.suppress(TimeoutError):
-            async with asyncio.timeout(0.5):
-                await self.coordination.silence_stream(stream)
+    async def try_silence(self, stream, *, wait=True):
+        if not stream:
+            return
+
+        async def run():
+            try:
+                async with asyncio.timeout(0.5):
+                    await self.coordination.silence_stream(stream)
+            except Exception as exc:
+                self.coordination.lease.failed(stream, type(exc).__name__)
+
+        task = self.silence_jobs.get(stream)
+        if task is None:
+            if len(self.silence_jobs) >= self.config.scope.max_tracked_streams:
+                return
+            task = asyncio.create_task(run(), name="mai-day-silence")
+            self.silence_jobs[stream] = task
+            task.add_done_callback(lambda done: self.silence_jobs.pop(stream, None))
+        await asyncio.wait({task}, timeout=0.5 if wait else 0)
 
     @staticmethod
     def hint_turn_id(kwargs):
@@ -470,7 +518,7 @@ class Plugin(NarrativeMixin, EcosystemMixin, MaiBotPlugin):
         state = self.engine.state()
         stream = str(kwargs.get("session_id") or kwargs.get("stream_id") or "")
         if (state["sleeping"] and self.config.sleep_silence) or self.stream_observation(stream):
-            await self.try_silence(stream)
+            await self.try_silence(stream, wait=False)
             kwargs["tool_definitions"] = [
                 tool
                 for tool in kwargs.get("tool_definitions", [])
@@ -565,6 +613,7 @@ class Plugin(NarrativeMixin, EcosystemMixin, MaiBotPlugin):
         if str(state.get("current_block", {}).get("id", "")).endswith(":nap") or str(
             previous.get("block_id", "")
         ).endswith(":nap"):
+            self.greeting_retries.clear()
             return
         changed = state["sleeping"] != previous["sleeping"]
         kind = "晚安" if state["sleeping"] else "早安"
@@ -577,19 +626,23 @@ class Plugin(NarrativeMixin, EcosystemMixin, MaiBotPlugin):
             self.greeting_retries.clear()
         for stream in self.greeting_retries.keys() - self.store.data["routes"].keys():
             del self.greeting_retries[stream]
-        for stream, route in list(self.store.data["routes"].items()):
+
+        async def greet_route(stream, route):
             retry = self.greeting_retries.get(stream)
             if not retry and not changed:
-                continue
+                return
+            if retry and parse(retry["expires_at"]) <= now:
+                del self.greeting_retries[stream]
+                return
             if retry and parse(retry["retry_at"]) > now:
-                continue
+                return
             retry = self.greeting_retries.pop(stream, None) or {
                 "key": f"{state['calendar_date']}:{kind}:{stream}",
                 "expires_at": (now + timedelta(minutes=self.config.greeting_window_minutes)).isoformat(),
             }
             key = retry["key"]
             if key in self.store.data["greetings"] or self.engine.now() >= parse(retry["expires_at"]):
-                continue
+                return
             matches = any(
                 target.platform == route.get("platform")
                 and (
@@ -603,28 +656,32 @@ class Plugin(NarrativeMixin, EcosystemMixin, MaiBotPlugin):
                 for target in self.config.targets
             )
             if not matches or self.stream_observation(stream):
-                continue
+                return
             try:
                 if not route.get("human_at") or self.engine.now() - parse(route["human_at"]) > timedelta(
                     minutes=self.config.active_group_recent_minutes
                 ):
-                    continue
+                    return
                 if not await self.target_in_scope(
                     route.get("platform", "qq"), route.get("group_id", ""), route.get("user_id", ""), stream
                 ):
-                    continue
+                    return
                 async with asyncio.timeout(75):
                     await self.send_greeting(stream, kind, state, key, retry)
                 if key in self.store.data["greetings"]:
-                    continue
+                    return
                 reason = "未确认发送成功"
             except Exception as exc:
                 reason = type(exc).__name__
-            if key not in self.store.data["greetings"] and backoff(retry, self.engine.now()):
+            if key in self.store.data["greetings"] or stream not in self.store.data["routes"]:
+                return
+            if backoff(retry, self.engine.now()) and parse(retry["retry_at"]) < parse(retry["expires_at"]):
                 self.greeting_retries[stream] = retry
             self.ctx.logger.warning(
                 "会话 %s 问候失败（%s，第 %d 次）", stream, reason, retry.get("attempts", 1)
             )
+
+        await run_routes(self.store.data["routes"], greet_route)
 
     async def send_greeting(self, stream, kind, state, key, retry=None):
         # Use a separate Replyer writing request, then send the exact generated text with a short-lived grant.
@@ -660,6 +717,7 @@ class Plugin(NarrativeMixin, EcosystemMixin, MaiBotPlugin):
                 or current["sleeping"] != state["sleeping"]
                 or parse(lease["expires_at"]) <= self.engine.now()
                 or (retry and parse(retry["expires_at"]) <= self.engine.now())
+                or (retry and stream not in self.store.data["routes"])
                 or self.stream_observation(stream)
             ):
                 return
@@ -810,6 +868,8 @@ class Plugin(NarrativeMixin, EcosystemMixin, MaiBotPlugin):
         try:
             now = self.engine.now()
             left, right = self.engine.availability_window(start, end, now)
+            if calendar_contexts is None and left < now:
+                raise ValueError("查档期请选择尚未开始的时间")
             day = left.astimezone(self.engine.zone).date()
             first = day - timedelta(days=1)
             count = (right.astimezone(self.engine.zone).date() - first).days + 1

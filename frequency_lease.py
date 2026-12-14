@@ -4,6 +4,8 @@ import asyncio
 import logging
 import math
 import time
+from contextlib import AsyncExitStack
+from weakref import WeakValueDictionary
 
 
 async def peer_state(ctx, name, **kwargs):
@@ -15,10 +17,11 @@ async def peer_state(ctx, name, **kwargs):
             if not await ctx.api.get(name, version="1"):
                 return {}
             response = await ctx.api.call(name, version="1", **kwargs)
-        while isinstance(response, dict) and response.get("success") and "result" in response:
+        while isinstance(response, dict) and response.get("success") is True and "result" in response:
             response = response["result"]
-        if isinstance(response, dict) and response.get("success"):
-            return response.get("data")
+        if isinstance(response, dict) and response.get("success") is True:
+            data = response.get("data")
+            return data if isinstance(data, dict) and data else None
     except Exception:
         pass
     return None
@@ -26,7 +29,7 @@ async def peer_state(ctx, name, **kwargs):
 
 async def yield_peer(ctx, plugin, stream):
     state = await peer_state(ctx, f"zeyr.{plugin}.yield_frequency", stream_id=stream)
-    return state is not None and bool(state.get("released", True))
+    return state == {} or (state is not None and state.get("released") is True)
 
 
 def adjust_value(response):
@@ -44,11 +47,13 @@ def adjust_value(response):
 
 
 async def read_adjust(ctx, stream):
-    return adjust_value(await ctx.frequency.get_adjust(stream))
+    async with asyncio.timeout(1.2):
+        return adjust_value(await ctx.frequency.get_adjust(stream))
 
 
 async def write_adjust(ctx, stream, value):
-    sent = await ctx.frequency.set_adjust(stream, value)
+    async with asyncio.timeout(1.2):
+        sent = await ctx.frequency.set_adjust(stream, value)
     if sent is not True and not (isinstance(sent, dict) and sent.get("success")):
         return False
     # MaiBot can acknowledge a write before a cold chat runtime exists.
@@ -60,7 +65,8 @@ class FrequencyLease:
     def __init__(self):
         self.owned = {}
         self.pending = {}
-        self.lock = asyncio.Lock()
+        self.locks = WeakValueDictionary()
+        self.checks = WeakValueDictionary()
         self.revision = 0
         self.errors = {}
         self._warned_at = {}
@@ -107,9 +113,15 @@ class FrequencyLease:
         self.errors.pop(stream, None)
         self._warned_at.pop(stream, None)
 
+    def revision_for(self, stream):
+        return self.checks.setdefault(stream, asyncio.Event())
+
     async def apply(self, ctx, stream, desired, *, revision=None, handoff=None):
-        async with self.lock:
-            if revision is not None and revision != self.revision:
+        async with self.locks.setdefault(stream, asyncio.Lock()):
+            if isinstance(revision, asyncio.Event):
+                if revision.is_set():
+                    return False
+            elif revision is not None and revision != self.revision:
                 return False
             try:
                 if stream not in self.owned and handoff and not await handoff(stream):
@@ -145,29 +157,40 @@ class FrequencyLease:
             return False
 
     async def release(self, ctx, only=None):
-        async with self.lock:
-            if not self.owned or (only is not None and only not in self.owned):
+        async with AsyncExitStack() as locks:
+            streams = (
+                [only]
+                if only is not None
+                else sorted(set(self.owned).union(self.locks, self.errors, self.checks))
+            )
+            for stream in streams:
+                await locks.enter_async_context(self.locks.setdefault(stream, asyncio.Lock()))
+            for stream in streams:
+                if check := self.checks.pop(stream, None):
+                    check.set()
+                if stream not in self.owned:
+                    self.succeeded(stream)
+            streams = [stream for stream in streams if stream in self.owned]
+            if not streams:
                 return True
             self.revision += 1
-            complete = True
-            for stream in [only] if only else list(self.owned):
-                prior = self.owned.get(stream)
-                if prior is None:
-                    continue
-                original = prior[0]
+
+            async def restore(stream):
+                original = self.owned[stream][0]
                 try:
                     value = await read_adjust(ctx, stream)
                     if self.matches(stream, value) and not math.isclose(value, original):
                         if not await write_adjust(ctx, stream, original):
                             self.failed(stream, "恢复原倍率后读回不一致")
-                            complete = False
-                            continue
+                            return
                 except Exception as exc:
                     self.failed(stream, str(exc) or type(exc).__name__)
-                    complete = False
-                    continue
+                    return
                 self.owned.pop(stream, None)
                 self.pending.pop(stream, None)
                 self.succeeded(stream)
+
+            for index in range(0, len(streams), 4):
+                await asyncio.gather(*(restore(stream) for stream in streams[index : index + 4]))
             await self.persist()
-            return complete
+            return all(stream not in self.owned for stream in streams)

@@ -134,10 +134,25 @@ class Engine:
     def event_revision(self):
         return self.store.data.get("event_revision", len(self.store.data["events"]))
 
+    def prune_routes(self, now):
+        routes = self.store.data["routes"]
+        cutoff = now - timedelta(days=max(3, self.config.window_days))
+        for route in routes.values():
+            route.setdefault("seen_at", route.get("human_at") or now.isoformat())
+        recent = sorted(routes.items(), key=lambda item: parse(item[1]["seen_at"]))
+        self.store.data["routes"] = {
+            stream: route
+            for stream, route in recent[-self.config.scope.max_tracked_streams :]
+            if parse(route["seen_at"]) >= cutoff
+        }
+        self.store.mark_dirty()
+
     def prune_history(self, now):
         data = self.store.data
         day = self.calendar_date(now)
         if data.get("history_pruned_on") == day.isoformat():
+            if len(data["routes"]) > self.config.scope.max_tracked_streams:
+                self.prune_routes(now)
             return
         cutoff = now - timedelta(days=max(3, self.config.window_days))
         data["event_revision"] = self.event_revision
@@ -158,14 +173,7 @@ class Engine:
                 )
             }
         data["shared_at"] = {key: stamp for key, stamp in data["shared_at"].items() if parse(stamp) >= cutoff}
-        for route in data["routes"].values():
-            route.setdefault("seen_at", route.get("human_at") or now.isoformat())
-        recent = sorted(data["routes"].items(), key=lambda item: parse(item[1]["seen_at"]), reverse=True)
-        data["routes"] = {
-            stream: route
-            for stream, route in recent[: self.config.scope.max_tracked_streams]
-            if parse(route["seen_at"]) >= cutoff
-        }
+        self.prune_routes(now)
         live_blocks = {row["id"] for row in data["manual"]}
         for key in ("plans", "future_revisions"):
             live_blocks.update(row["id"] for plan in data.get(key, {}).values() for row in plan["blocks"])

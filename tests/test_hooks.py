@@ -1,5 +1,6 @@
 import asyncio
 from datetime import timedelta
+from threading import Event
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
@@ -248,6 +249,51 @@ async def test_planner_filters_tools_even_when_silence_is_blocked(plugin):
     plugin.coordination.silence_stream.assert_awaited_once_with("s")
     assert response["action"] == "continue"
     assert response["modified_kwargs"]["tool_definitions"] == []
+    await plugin.stop_background()
+
+
+async def test_planner_filters_during_slow_lease_write_and_drains_one_job(plugin, tmp_path):
+    plugin.engine.state = lambda: {"sleeping": True, "phase": "sleep", "anchor": "睡觉"}
+    plugin.store.data["routes"]["s"] = {"platform": "qq", "group_id": "g"}
+    plugin.ctx.paths = SimpleNamespace(data_dir=tmp_path)
+    plugin.ctx.frequency = SimpleNamespace(get_adjust=AsyncMock(return_value=1.0), set_adjust=AsyncMock())
+    lease = plugin.coordination.lease
+    await lease.recover(plugin.ctx)
+    loop = asyncio.get_running_loop()
+    writing, resume = asyncio.Event(), Event()
+
+    def slow_write(data):
+        loop.call_soon_threadsafe(writing.set)
+        assert resume.wait(3)
+
+    lease.journal._write = slow_write
+    request = {"stream_id": "s", "items": [], "tool_definitions": [{"function": {"name": "send_poke"}}]}
+    try:
+        async with asyncio.timeout(0.5):
+            first = await plugin.planner(**request)
+        await asyncio.wait_for(writing.wait(), timeout=1)
+        pending = plugin.silence_jobs["s"]
+        async with asyncio.timeout(0.5):
+            second = await plugin.planner(**request)
+        assert first["modified_kwargs"]["tool_definitions"] == []
+        assert second["modified_kwargs"]["tool_definitions"] == []
+        assert plugin.silence_jobs == {"s": pending}
+        await asyncio.sleep(0.55)
+        assert not pending.done()
+    finally:
+        resume.set()
+        await plugin.on_unload()
+    assert pending.done() and not plugin.silence_jobs and not lease.owned
+    plugin.ctx.frequency.set_adjust.assert_not_awaited()
+
+
+async def test_active_routes_are_lru_bounded_before_daily_cleanup(plugin):
+    plugin.config.scope.max_tracked_streams = 2
+    for stream in ("a", "b", "a", "c"):
+        await plugin.observe_message(
+            message={"platform": "qq", "session_id": stream, "message_info": {"user_info": {"user_id": "u"}}}
+        )
+    assert list(plugin.store.data["routes"]) == ["a", "c"]
 
 
 async def test_receiving_messages_batches_route_persistence(plugin, monkeypatch):

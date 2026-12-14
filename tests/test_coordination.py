@@ -8,6 +8,7 @@ import pytest
 from conftest import module
 
 Coordination = importlib.import_module(module.__package__ + ".coordination").Coordination
+frequency = importlib.import_module(module.__package__ + ".frequency_lease")
 
 
 def make(tmp_path):
@@ -17,6 +18,23 @@ def make(tmp_path):
     p.engine = module.Engine(p.config, p.store)
     p.engine.now = lambda: datetime.fromisoformat("2026-11-27T16:00:00+08:00")
     return p
+
+
+@pytest.mark.parametrize("data", [None, "true", 1, [], {}, {"other": True}, {"released": "false"}])
+async def test_only_absence_or_explicit_release_allows_handoff(data):
+    ctx = SimpleNamespace(
+        api=SimpleNamespace(
+            get=AsyncMock(return_value=True), call=AsyncMock(return_value=module.result(data))
+        )
+    )
+    state = await frequency.peer_state(ctx, "state")
+    if not data or not isinstance(data, dict):
+        assert state is None
+    assert not await frequency.yield_peer(ctx, "other", "s")
+    ctx.api.call.return_value = module.result({"released": True})
+    assert await frequency.yield_peer(ctx, "other", "s")
+    ctx.api.get.return_value = None
+    assert await frequency.yield_peer(ctx, "other", "s")
 
 
 @pytest.mark.parametrize("after_delivery", [False, True])
@@ -83,6 +101,70 @@ async def test_legacy_lease_without_pending_writes_is_recoverable(tmp_path):
     )
     assert await lease.recover(ctx)
     ctx.frequency.set_adjust.assert_awaited_once_with("group", 0.8)
+
+
+@pytest.mark.parametrize("only", [None, "a"])
+async def test_release_invalidates_only_affected_decisions_and_reclaims_errors(tmp_path, only):
+    lease = make(tmp_path).coordination.lease
+    read = AsyncMock(return_value=1.0)
+    ctx = SimpleNamespace(frequency=SimpleNamespace(get_adjust=read))
+    assert await lease.release(ctx)
+    lease.owned["a"] = (1.0, 1.0)
+    lease.failed("gone", "临时错误")
+    first = lease.revision_for("a")
+    other = lease.revision_for("b")
+    assert await lease.release(ctx, only)
+    assert not await lease.apply(ctx, "a", 1.0, revision=first)
+    assert await lease.apply(ctx, "b", 1.0, revision=other) is (only is not None)
+    if only is not None:
+        assert "gone" in lease.errors
+        await lease.release(ctx, "gone")
+    assert not lease.errors and not lease._warned_at
+    assert await lease.release(ctx)
+    assert not lease.owned and not lease.pending
+
+
+async def test_frequency_is_parallel_across_streams_and_serial_per_stream(tmp_path):
+    plugin = make(tmp_path)
+    lease = plugin.coordination.lease
+    blocked, healthy, resume = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    values = {"slow": 1.0, "good": 1.0}
+
+    async def read(stream):
+        if stream == "slow":
+            blocked.set()
+            await resume.wait()
+        else:
+            healthy.set()
+        return values[stream]
+
+    async def write(stream, value):
+        values[stream] = value
+        return True
+
+    ctx = SimpleNamespace(
+        paths=SimpleNamespace(data_dir=tmp_path),
+        frequency=SimpleNamespace(get_adjust=read, set_adjust=write),
+    )
+    plugin._set_context(ctx)
+    await lease.recover(ctx)
+    plugin.store.data["routes"] = {stream: {"group_id": stream} for stream in values}
+    lease.failed("old", "不再生效")
+    plugin.greeting_retries["old"] = {}
+    job = asyncio.create_task(plugin.sync_frequency())
+    async with asyncio.timeout(1):
+        await blocked.wait()
+        await healthy.wait()
+    release = asyncio.create_task(lease.release(ctx, "slow"))
+    await asyncio.sleep(0)
+    assert not release.done() and not job.done()
+    resume.set()
+    await asyncio.gather(job, release)
+    assert not lease.errors and not lease._warned_at and not plugin.greeting_retries
+    assert set(lease.owned) == {"good"} and values["slow"] == 1.0
+    assert await lease.release(ctx)
+    assert values == {"slow": 1.0, "good": 1.0}
+    assert not module.StateFile(lease.journal.path, {"schema_version": 1}).data["owned"]
 
 
 def test_block_local_jitter_zero_and_locked_negotiation_cannot_be_overridden(tmp_path):
@@ -294,6 +376,69 @@ async def test_private_routes_do_not_invalidate_pending_adjustments_and_removed_
     plugin.coordination.lease.release.assert_awaited_once_with(plugin.ctx, "gone")
 
 
+@pytest.mark.parametrize("change", ["sleep", "observation", "replace", "exclude"])
+async def test_pending_weight_cannot_override_new_silence_or_replaced_route(tmp_path, change):
+    plugin = make(tmp_path)
+    routes = plugin.store.data["routes"]
+    routes["s"] = {"platform": "qq", "group_id": "g"}
+    state = {"sleeping": False, "current_block": {"reply_weight": 1.05}}
+    plugin.engine.state = lambda: state
+    writes = []
+
+    async def call(name, **kwargs):
+        if change == "replace":
+            routes["s"] = dict(routes["s"])
+        elif change == "exclude":
+            plugin.set_group_scope_override("qq", "g", "exclude")
+        else:
+            if change == "sleep":
+                state["sleeping"] = True
+            else:
+                plugin.observation_peers.add(("qq", "g"))
+            await plugin.coordination.silence_stream("s")
+        return module.result({"weight": 1.0})
+
+    async def write(stream, value):
+        writes.append(value)
+        return True
+
+    plugin._set_context(
+        SimpleNamespace(
+            api=SimpleNamespace(
+                get=AsyncMock(side_effect=lambda name, **kwargs: name.endswith("get_chat_weight")),
+                call=AsyncMock(side_effect=call),
+            ),
+            frequency=SimpleNamespace(
+                get_adjust=AsyncMock(side_effect=lambda stream: writes[-1] if writes else 0.8),
+                set_adjust=write,
+            ),
+        )
+    )
+    await plugin.sync_frequency()
+    plugin.ctx.api.call.assert_awaited_once()
+    assert not plugin.coordination.lease.errors
+    if change in ("sleep", "observation"):
+        assert writes == [0.0] and plugin.coordination.owned["s"] == (0.8, 0.0)
+    else:
+        assert not writes and not plugin.coordination.owned
+
+
+async def test_silence_rechecks_sleep_after_scope_lookup(tmp_path):
+    plugin = make(tmp_path)
+    plugin.store.data["routes"]["s"] = {"platform": "qq", "group_id": "g"}
+    state = {"sleeping": True}
+    plugin.engine.state = lambda: state
+
+    async def wake(*args):
+        state["sleeping"] = False
+        return True
+
+    plugin.target_in_scope = wake
+    plugin.coordination._apply_adjust = AsyncMock(return_value=True)
+    assert not await plugin.coordination.silence_stream("s")
+    plugin.coordination._apply_adjust.assert_not_awaited()
+
+
 async def test_catchup_retries_failed_stream_only_after_backoff_and_stops(tmp_path):
     plugin = make(tmp_path)
     now = plugin.engine.now()
@@ -316,6 +461,67 @@ async def test_catchup_retries_failed_stream_only_after_backoff_and_stops(tmp_pa
         assert history.await_count == count + 1
     assert [call.args[0] for call in history.await_args_list] == ["bad", "good", "bad", "bad", "bad"]
     assert not plugin.store.data["catchup_pending"]
+
+
+@pytest.mark.parametrize("stage", ["generate", "replace", "exclude", "append", "cancel"])
+async def test_catchup_does_not_retry_expired_routes_or_lose_successful_inserts(tmp_path, stage):
+    plugin = make(tmp_path)
+    routes = plugin.store.data["routes"]
+    routes["s"] = {"platform": "qq", "group_id": "g"}
+    started = asyncio.Event()
+
+    async def evict():
+        routes.pop("s")
+        await plugin.sync_frequency()
+
+    async def generate(*args, **kwargs):
+        if stage == "cancel":
+            started.set()
+            await asyncio.Event().wait()
+        elif stage == "generate":
+            await evict()
+        elif stage == "replace":
+            routes["s"] = dict(routes["s"])
+        elif stage == "exclude":
+            plugin.set_group_scope_override("qq", "g", "exclude")
+        return {"success": True, "text": "约好聚餐"}
+
+    async def insert(*args, **kwargs):
+        if stage == "append":
+            await evict()
+        return {"success": True}
+
+    history = AsyncMock(return_value=[{"processed_plain_text": "一起聚餐"}] * 99)
+    append = AsyncMock(side_effect=insert)
+    plugin._set_context(
+        SimpleNamespace(
+            message=SimpleNamespace(get_by_time_in_chat=history),
+            llm=SimpleNamespace(generate=generate),
+            maisaka=SimpleNamespace(context=SimpleNamespace(append=append)),
+            logger=Mock(),
+        )
+    )
+    await plugin.coordination.catchup(True, None)
+    job = asyncio.create_task(plugin.coordination.catchup(False, {"sleeping": True}))
+    if stage == "cancel":
+        await asyncio.wait_for(started.wait(), timeout=2)
+        job.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await job
+        assert plugin.store.data["catchup_pending"]
+    else:
+        await job
+        assert not plugin.store.data["catchup_pending"]
+    if stage == "append":
+        append.assert_awaited_once()
+        key = f"s:{plugin.store.data['sleep_started_at']}"
+        assert plugin.store.data["catchup_done"][key]["messages_read"] == 99
+    else:
+        append.assert_not_awaited()
+        assert not plugin.store.data["catchup_done"]
+    assert not plugin.coordination.summaries and not plugin.coordination.status
+    assert not plugin.store.data["catchup_retries"]
+    plugin.ctx.logger.warning.assert_not_called()
 
 
 async def test_greeting_reuses_generated_text_after_failed_send_and_does_not_block_peers(tmp_path):
@@ -360,3 +566,110 @@ async def test_tick_syncs_once_without_waiting_for_model_and_cancels_background_
     pending = plugin.background_jobs["prepare"]
     await plugin.on_unload()
     assert pending.cancelled()
+
+
+async def test_first_transition_waits_for_workday_skeleton_but_not_model(tmp_path, monkeypatch):
+    plugin = make(tmp_path)
+    plugin.config.preset = "custom"
+    plugin.config.daily_polish.enabled = True
+    week = plugin.config.preset_map["custom"]
+    week.weekdays = [module.Block(start="15:00", end="17:00", title="睡觉", sleeping=True)]
+    week.weekend = [module.Block(start="15:00", end="17:00", title="散步", sleeping=False)]
+    assert plugin.engine.state()["sleeping"]
+    plugin.store.data["last_state"] = {"sleeping": False}
+    waiting = asyncio.Event()
+
+    async def call(name, **kwargs):
+        if name.endswith("get_day_context"):
+            return module.result({"is_workday": False, "valid": True})
+        return module.result({"items": []})
+
+    async def slow_model(*args, **kwargs):
+        waiting.set()
+        await asyncio.Event().wait()
+
+    async def tick(seconds):
+        if seconds != 3:
+            await asyncio.wait_for(waiting.wait(), timeout=2)
+            raise asyncio.CancelledError
+
+    plugin._set_context(
+        SimpleNamespace(
+            api=SimpleNamespace(get=AsyncMock(return_value=True), call=call),
+            llm=SimpleNamespace(generate=slow_model),
+            logger=Mock(),
+        )
+    )
+    observed = []
+    plugin.sync_frequency = AsyncMock(side_effect=lambda: observed.append(plugin.engine.state()["sleeping"]))
+    plugin.greet = AsyncMock()
+    monkeypatch.setattr(asyncio, "sleep", tick)
+    async with asyncio.timeout(3):
+        with pytest.raises(asyncio.CancelledError):
+            await plugin.loop()
+    assert observed == [False]
+    assert not plugin.store.data["last_state"]["sleeping"]
+    assert not any(event["kind"] == "sleep" for event in plugin.store.data["events"])
+    plugin.greet.assert_not_awaited()
+    await plugin.on_unload()
+
+
+async def test_slow_greeting_does_not_delay_peer_or_survive_unload(tmp_path):
+    plugin = make(tmp_path)
+    plugin.config.good_morning_mode = "proactive"
+    plugin.config.targets = [module.config_models.Target(group_id=name) for name in ("1000", "1001")]
+    plugin.store.data["routes"] = {
+        name: {"platform": "qq", "group_id": name, "human_at": plugin.engine.now().isoformat()}
+        for name in ("1000", "1001")
+    }
+    sent = asyncio.Event()
+
+    async def generate(stream, **kwargs):
+        if stream == "1000":
+            await asyncio.Event().wait()
+        return {"success": True, "text": "早呀"}
+
+    async def send(text, stream, **kwargs):
+        sent.set()
+        return True
+
+    plugin._set_context(
+        SimpleNamespace(
+            maisaka=SimpleNamespace(reply=SimpleNamespace(generate=generate)),
+            send=SimpleNamespace(text=send),
+            logger=Mock(),
+        )
+    )
+    plugin.schedule_background("greeting", plugin.greet, plugin.engine.state(), {"sleeping": True})
+    await asyncio.wait_for(sent.wait(), timeout=2)
+    assert not plugin.background_jobs["greeting"].done()
+    await plugin.on_unload()
+    assert set(plugin.store.data["shared_at"]) == {"1001"}
+    assert not plugin.store.data["leases"] and not plugin.background_jobs and not plugin.greeting_retries
+
+
+async def test_retrying_card_insert_reuses_summary_and_history(tmp_path):
+    plugin = make(tmp_path)
+    now = plugin.engine.now()
+    plugin.engine.now = lambda: now
+    plugin.store.data["routes"] = {"s": {"platform": "qq", "group_id": "1000"}}
+    history = AsyncMock(return_value=[{"processed_plain_text": "去聚餐"}] * 99)
+    generate = AsyncMock(return_value={"success": True, "text": "约好聚餐"})
+    append = AsyncMock(side_effect=[TimeoutError(), {"success": True}])
+    plugin._set_context(
+        SimpleNamespace(
+            message=SimpleNamespace(get_by_time_in_chat=history),
+            llm=SimpleNamespace(generate=generate),
+            maisaka=SimpleNamespace(context=SimpleNamespace(append=append)),
+            logger=Mock(),
+        )
+    )
+    await plugin.coordination.catchup(True, None)
+    await plugin.coordination.catchup(False, {"sleeping": True})
+    assert plugin.store.data["catchup_pending"]
+    now += timedelta(minutes=1)
+    await plugin.coordination.catchup(False, None)
+    assert not plugin.store.data["catchup_pending"] and not plugin.coordination.summaries
+    history.assert_awaited_once()
+    generate.assert_awaited_once()
+    assert append.await_count == 2

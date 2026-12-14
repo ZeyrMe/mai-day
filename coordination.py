@@ -12,6 +12,18 @@ from .runtime import confirmed_api, identity, optional_api, render
 MAX_ATTEMPTS = 4
 
 
+async def run_routes(routes, operation, limit=4):
+    pending = iter(list(routes.items()))
+
+    async def worker():
+        for stream, route in pending:
+            await operation(stream, route)
+
+    async with asyncio.TaskGroup() as tasks:
+        for _ in range(min(limit, len(routes))):
+            tasks.create_task(worker())
+
+
 def backoff(record, now):
     attempts = record.get("attempts", 0) + 1
     record.update(
@@ -29,6 +41,7 @@ class Coordination:
         self.users = {}
         self.status = {}
         self.means = {}
+        self.summaries = {}
 
     def participant(self, stream, user, now):
         config = self.plugin.config.weights
@@ -48,31 +61,39 @@ class Coordination:
         ctx = self.plugin.ctx
         return await yield_peer(ctx, "mai-insights", stream) and await yield_peer(ctx, "mai-circle", stream)
 
+    async def _route_in_scope(self, stream, route):
+        return await self.plugin.target_in_scope(
+            route.get("platform", "qq"), route.get("group_id", ""), route.get("user_id", ""), stream
+        )
+
+    def _sleep_silent(self):
+        return self.plugin.config.sleep_silence and self.plugin.engine.state()["sleeping"]
+
     async def _apply_adjust(self, stream, desired, *, revision=None):
         p = self.plugin
+        if not p.config.enabled or not p.store.data["routes"].get(stream, {}).get("group_id"):
+            return False
         if await self.lease.apply(p.ctx, stream, desired, handoff=self.take_frequency, revision=revision):
-            p.store.data.setdefault("frequency_adjust", {})[stream] = desired
+            recorded = p.store.data.setdefault("frequency_adjust", {})
+            if recorded.get(stream) != desired:
+                recorded[stream] = desired
+                p.store.mark_dirty()
             return True
         return False
 
     async def silence_stream(self, stream):
         p = self.plugin
-        revision = self.lease.revision
         if not stream or not p.config.enabled:
             return False
+        revision = self.lease.revision_for(stream)
         route = p.store.data["routes"].get(stream, {})
         if not route.get("group_id"):
             return False
-        is_obs = p.stream_observation(stream)
-        state = p.engine.state()
-        if not is_obs and not (
-            state["sleeping"]
-            and p.config.sleep_silence
-            and await p.target_in_scope(
-                route.get("platform", "qq"), route.get("group_id", ""), route.get("user_id", ""), stream
-            )
-        ):
-            return False
+        if not p.stream_observation(stream):
+            if not self._sleep_silent() or not await self._route_in_scope(stream, route):
+                return False
+            if p.store.data["routes"].get(stream) is not route or not self._sleep_silent():
+                return False
         with contextlib.suppress(Exception):
             return await self._apply_adjust(stream, 0.0, revision=revision)
         return False
@@ -83,9 +104,10 @@ class Coordination:
             await self.restore()
             return
         routes = p.store.data["routes"]
-        for stream in set(self.owned).union(p.store.data.get("frequency_adjust", {})) - routes.keys():
-            await self.restore(stream)
-        for index in (self.users, self.means, self.status, p.last_bot):
+        tracked = set(self.owned).union(self.lease.errors, p.store.data.get("frequency_adjust", {}))
+        targets = {stream: None for stream in tracked - routes.keys()}
+        targets.update(routes)
+        for index in (self.users, self.means, self.status, self.summaries, p.last_bot, p.greeting_retries):
             for stream in index.keys() - routes.keys():
                 del index[stream]
         state = p.engine.state()
@@ -98,31 +120,38 @@ class Coordination:
             day = 0
         elif state.get("low_energy"):
             day *= p.config.low_energy.weight
-        for stream, route in list(p.store.data["routes"].items()):
-            if not route.get("group_id"):
-                await self.restore(stream)
-                continue
-            await p.check_observation(route.get("platform", "qq"), route["group_id"])
-            is_obs = p.stream_observation(stream)
-            if is_obs:
-                await self._apply_adjust(stream, 0.0)
-                continue
-            if not await p.target_in_scope(
-                route.get("platform", "qq"), route.get("group_id", ""), route.get("user_id", ""), stream
-            ):
-                await self.restore(stream)
-                continue
-            if sleeping_silent:
-                await self._apply_adjust(stream, 0.0)
-                continue
-            if not p.config.weights.enabled:
-                await self.restore(stream)
-                continue
+
+        async def sync(stream, route):
+            try:
+                await self.sync_route(stream, route, day, sleeping_silent)
+            except Exception as exc:
+                self.lease.failed(stream, type(exc).__name__)
+
+        await run_routes(targets, sync)
+
+    async def sync_route(self, stream, route, day, sleeping_silent):
+        p = self.plugin
+        if not p.store.data["routes"].get(stream, {}).get("group_id"):
+            await self.restore(stream)
+            return
+        if not route:
+            return
+        revision = self.lease.revision_for(stream)
+        await p.check_observation(route.get("platform", "qq"), route["group_id"])
+        if p.store.data["routes"].get(stream) is not route:
+            return
+        if p.stream_observation(stream):
+            await self._apply_adjust(stream, 0.0, revision=revision)
+            return
+        allowed = await self._route_in_scope(stream, route)
+        weights = p.config.weights
+        relation = None
+        if allowed and weights.enabled and not sleeping_silent:
             now = p.engine.now()
             users = [
                 uid
                 for uid, at in self.users.get(stream, {}).items()
-                if now - at < timedelta(minutes=p.config.weights.participant_window_minutes)
+                if now - at < timedelta(minutes=weights.participant_window_minutes)
             ]
             relation = await optional_api(
                 p.ctx,
@@ -131,25 +160,56 @@ class Coordination:
                 user_ids=users,
                 scope_kind="group",
             )
-            weight = float((relation or {}).get("weight", 1))
-            if p.config.weights.normalize_circle:
-                mean = self.means.get(stream, 1)
-                mean += p.config.weights.normalization_alpha * (weight - mean)
-                self.means[stream] = mean
-                weight /= mean
-            desired = (
-                max(p.config.weights.min_adjust, min(p.config.weights.max_adjust, day * weight)) if day else 0
-            )
-            await self._apply_adjust(stream, desired)
+            allowed = await self._route_in_scope(stream, route)
+        if (
+            revision.is_set()
+            or not p.config.enabled
+            or p.store.data["routes"].get(stream) is not route
+            or p.stream_observation(stream)
+            or sleeping_silent != self._sleep_silent()
+        ):
+            return
+        if not allowed or (not sleeping_silent and not weights.enabled):
+            await self.restore(stream)
+            return
+        if sleeping_silent:
+            await self._apply_adjust(stream, 0.0, revision=revision)
+            return
+        weight = float((relation or {}).get("weight", 1))
+        if weights.normalize_circle:
+            mean = self.means.get(stream, 1)
+            mean += weights.normalization_alpha * (weight - mean)
+            self.means[stream] = mean
+            weight /= mean
+        desired = max(weights.min_adjust, min(weights.max_adjust, day * weight)) if day else 0
+        await self._apply_adjust(stream, desired, revision=revision)
 
     async def restore(self, only=None):
-        if only is None or only in self.owned:
+        if only is None or only in self.owned or only in self.lease.errors or only in self.lease.checks:
             await self.lease.release(self.plugin.ctx, only)
         recorded = self.plugin.store.data.setdefault("frequency_adjust", {})
-        for stream in list(recorded):
-            if (not only or only == stream) and stream not in self.owned:
+        for stream in (only,) if only is not None else list(recorded):
+            if stream in recorded and stream not in self.owned:
                 del recorded[stream]
                 self.plugin.store.mark_dirty()
+
+    async def finish_catchup(self, stream, key):
+        plugin = self.plugin
+        status = self.status[stream]
+        if text := self.summaries.get(stream):
+            appended = await plugin.ctx.maisaka.context.append(
+                stream,
+                [{"type": "text", "data": text}],
+                visible_text=text,
+                source_kind="sleep_catchup",
+                replyable=False,
+            )
+            if not isinstance(appended, dict) or not appended.get("success"):
+                raise ValueError("插卡失败")
+            self.summaries.pop(stream, None)
+        plugin.store.data["catchup_done"][key] = status
+        plugin.store.data["catchup_retries"].pop(key, None)
+        await plugin.store.commit()
 
     async def catchup(self, sleeping, previous, *, process=True):
         p = self.plugin
@@ -159,6 +219,7 @@ class Coordination:
                 p.store.data["sleep_started_at"] = now.isoformat()
                 p.store.data["catchup_pending"] = False
                 p.store.data["catchup_retries"] = {}
+                self.summaries.clear()
                 await p.store.commit()
             return
         if previous and previous["sleeping"]:
@@ -174,22 +235,38 @@ class Coordination:
             await p.store.commit()
             return
         retries = p.store.data.setdefault("catchup_retries", {})
-        for stream, route in list(p.store.data["routes"].items()):
+
+        async def process_route(stream, route):
+            nonlocal failed
+
+            def current():
+                return (
+                    p.config.enabled
+                    and p.config.catchup.enabled
+                    and p.store.data["routes"].get(stream) is route
+                    and p.store.data.get("sleep_started_at") == start
+                    and not p.stream_observation(stream)
+                )
+
+            async def allowed():
+                return current() and await self._route_in_scope(stream, route) and current()
+
             key = f"{stream}:{start}"
             if key in p.store.data.setdefault("catchup_done", {}):
-                continue
+                return
             retry = retries.get(key, {})
             if retry.get("attempts", 0) >= MAX_ATTEMPTS:
-                continue
+                return
             if retry and parse(retry["retry_at"]) > p.engine.now():
                 failed = True
-                continue
+                return
             try:
-                if p.stream_observation(stream) or not await p.target_in_scope(
-                    route.get("platform", "qq"), route.get("group_id", ""), route.get("user_id", ""), stream
-                ):
-                    continue
+                if not await allowed():
+                    return
                 async with asyncio.timeout(p.config.catchup.timeout_seconds):
+                    if stream in self.summaries:
+                        await self.finish_catchup(stream, key)
+                        return
                     response = await p.ctx.message.get_by_time_in_chat(
                         stream,
                         str(parse(start).timestamp()),
@@ -222,11 +299,8 @@ class Coordination:
                         )
                     ]
                     count = len(valid)
-                    self.status[stream] = {
-                        "at": now.isoformat(),
-                        "messages_read": count,
-                        "truncated": fetched_count >= p.config.catchup.max_messages,
-                    }
+                    if not current():
+                        return
                     if count >= p.config.catchup.min_messages:
                         material = json.dumps(
                             [
@@ -239,6 +313,8 @@ class Coordination:
                             render(p.config.catchup.instruction, material=material),
                             model=p.config.catchup.model_task,
                         )
+                        if not await allowed():
+                            return
                         if not isinstance(generated, dict) or not generated.get("success"):
                             raise ValueError("摘要失败")
                         text = str(generated.get("response") or generated.get("text") or "")[
@@ -246,22 +322,21 @@ class Coordination:
                         ]
                         if not text:
                             raise ValueError("摘要为空")
-                        appended = await p.ctx.maisaka.context.append(
-                            stream,
-                            [{"type": "text", "data": text}],
-                            visible_text=text,
-                            source_kind="sleep_catchup",
-                            replyable=False,
-                        )
-                        if not isinstance(appended, dict) or not appended.get("success"):
-                            raise ValueError("插卡失败")
-                    p.store.data["catchup_done"][key] = self.status[stream]
-                    retries.pop(key, None)
-                    await p.store.commit()
+                        self.summaries[stream] = text
+                    self.status[stream] = {
+                        "at": now.isoformat(),
+                        "messages_read": count,
+                        "truncated": fetched_count >= p.config.catchup.max_messages,
+                    }
+                    await self.finish_catchup(stream, key)
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
+                if not current():
+                    return
                 pending = backoff(retry, p.engine.now())
+                if not pending:
+                    self.summaries.pop(stream, None)
                 failed |= pending
                 retries[key] = retry
                 await p.store.commit()
@@ -272,6 +347,9 @@ class Coordination:
                     retry["attempts"],
                     "稍后重试" if pending else "本次睡眠不再重试",
                 )
+
+        await run_routes(p.store.data["routes"], process_route)
         if not failed:
             p.store.data["catchup_pending"] = False
+            self.summaries.clear()
             await p.store.commit()

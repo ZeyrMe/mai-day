@@ -38,6 +38,8 @@ async def test_calendar_immediate_start_allows_transit_but_rejects_expired_slots
     start = (now - timedelta(milliseconds=50)).isoformat()
     answer = await plugin.api_availability(start, calendar_contexts={})
     assert answer["success"] and answer["data"]["horizon"] == "near"
+    assert not (await plugin.api_availability(start))["success"]
+    assert not (await plugin.query_schedule(start=start))["success"]
     for invalid in (now - timedelta(minutes=1), now + timedelta(days=366)):
         assert not (await plugin.api_availability(invalid.isoformat(), calendar_contexts={}))["success"]
     expired = await plugin.api_availability(start, end=now.isoformat(), calendar_contexts={})

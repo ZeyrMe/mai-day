@@ -241,7 +241,9 @@ class PeerRejected(RuntimeError):
     """The peer processed this request and returned a business refusal."""
 
 
-async def confirmed_api(ctx: Any, full_name: str, *, timeout_seconds: float = 1.2, **kwargs: Any) -> Any:
+async def confirmed_api(
+    ctx: Any, full_name: str, *, timeout_seconds: float = 1.2, require_data: bool = False, **kwargs: Any
+) -> Any:
     """Absent optional peer returns None; an installed but failed peer is retryable."""
     if not hasattr(ctx, "api"):
         return None
@@ -257,6 +259,8 @@ async def confirmed_api(ctx: Any, full_name: str, *, timeout_seconds: float = 1.
         raise PeerRejected("Peer refused request: " + full_name)
     if not isinstance(payload, dict) or not payload.get("success"):
         raise RuntimeError("Peer operation failed: " + full_name)
+    if require_data and payload.get("data") is None:
+        raise RuntimeError("Peer returned no data: " + full_name)
     return payload.get("data")
 
 
